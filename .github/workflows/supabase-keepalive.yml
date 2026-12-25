@@ -1,0 +1,61 @@
+# Scheduled Keepalive Workflow for Supabase Free-Tier Project
+#
+# Purpose:
+#   Supabase automatically pauses Free-Tier projects after ~7 days without
+#   database traffic. This workflow runs every 4 days (and can also be triggered
+#   manually) to execute a lightweight read against PostgREST (`public.firms`)
+#   and the Auth health endpoint, keeping the Auth/Firm database awake.
+#
+# Required GitHub Repository Secrets:
+#   - SUPABASE_URL:      e.g. https://vytpzppooltcxjvvpzyk.supabase.co
+#   - SUPABASE_ANON_KEY: Public anon key from Supabase Project Settings -> API
+
+name: Supabase Keepalive
+
+on:
+  schedule:
+    # Runs at 06:00 UTC every 4 days once merged to the default branch (main)
+    - cron: "0 6 */4 * *"
+  push:
+    branches:
+      - partial-migration-supabase-gsheets
+    paths:
+      - ".github/workflows/supabase-keepalive.yml"
+  workflow_dispatch:
+
+jobs:
+  ping-supabase-database:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Query Supabase PostgREST and Auth Health
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::error::SUPABASE_URL and SUPABASE_ANON_KEY repository secrets must be configured."
+            exit 1
+          fi
+
+          # 1. Hit PostgREST so Postgres registers real query activity (RLS returns 200 with [] for anon)
+          REST_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            "${SUPABASE_URL}/rest/v1/firms?select=id&limit=1" \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}")
+
+          echo "PostgREST keepalive HTTP status: ${REST_STATUS}"
+          if [ "$REST_STATUS" -lt 200 ] || [ "$REST_STATUS" -ge 300 ]; then
+            echo "::error::Supabase PostgREST keepalive failed with HTTP ${REST_STATUS}"
+            exit 1
+          fi
+
+          # 2. Verify GoTrue Auth container health
+          AUTH_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            "${SUPABASE_URL}/auth/v1/health" \
+            -H "apikey: ${SUPABASE_ANON_KEY}")
+
+          echo "Supabase Auth health HTTP status: ${AUTH_STATUS}"
+          if [ "$AUTH_STATUS" -lt 200 ] || [ "$AUTH_STATUS" -ge 300 ]; then
+            echo "::error::Supabase Auth health check failed with HTTP ${AUTH_STATUS}"
+            exit 1
+          fi
