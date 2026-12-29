@@ -125,7 +125,9 @@ export function startGoogleOAuthRedirect(options: {
     scope: GOOGLE_CLOUD_LEDGER_SCOPES,
     include_granted_scopes: "true",
     state: nonce,
-    prompt: options.forceAccountSelection ? "select_account consent" : "consent",
+    // Always show Google's account picker so users with multiple Gmail accounts
+    // (or different login vs. Drive/outbound emails) can pick the exact account.
+    prompt: "select_account consent",
   });
 
   window.location.assign(`${GOOGLE_OAUTH2_AUTH_ENDPOINT}?${params.toString()}`);
