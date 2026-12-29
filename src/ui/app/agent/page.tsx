@@ -433,10 +433,9 @@ export default function InvoiceGeneratorPage() {
   useEffect(() => {
     if (!isLoading) return;
     const steps = [
-      "Reading client directory from Google Sheets...",
-      "Structuring billing details...",
-      "Rendering PDF document...",
-      "Uploading PDF to Google Drive and updating ledger...",
+      "Checking your firm's Google Sheet...",
+      "Processing your request...",
+      "Finalizing ledger update...",
     ];
     let stepIndex = 0;
     setLoadingText(steps[0]);
@@ -554,6 +553,7 @@ export default function InvoiceGeneratorPage() {
     const previousMessages = [...messages];
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
+    setStatus("idle");
     setErrorMessage("");
     setSuccessFile("");
 

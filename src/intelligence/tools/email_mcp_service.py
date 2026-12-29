@@ -13,7 +13,11 @@ load_dotenv()
 
 @mcp.tool()
 def send_invoice_on_email(
-    target_email: str, pdf_file_path: str, client_name: str, sender_email: str
+    target_email: str,
+    pdf_file_path: str,
+    client_name: str,
+    sender_email: str,
+    firm_name: str = "Our Legal Firm",
 ) -> str:
     # sender_email = os.getenv("SENDER_EMAIL")
     app_password = os.getenv("APP_PASSWORD")
@@ -34,12 +38,13 @@ def send_invoice_on_email(
         return "ERROR FILE NOT FOUND"
 
     try:
+        display_firm_name = (firm_name or "Our Legal Firm").strip() or "Our Legal Firm"
         msg = EmailMessage()
-        msg["Subject"] = f"Your legal invoice from Pentacle legal firm: {client_name}"
+        msg["Subject"] = f"Your legal invoice from {display_firm_name}: {client_name}"
         msg["From"] = sender_email
         msg["To"] = target_email
         msg.set_content(
-            f"Hello {client_name},\n\nPlease find your generated invoice attached.\n\nBest,\nPentacles Legal"
+            f"Hello {client_name},\n\nPlease find your generated invoice attached.\n\nBest,\n{display_firm_name}"
         )
 
         with open(pdf_file_path, "rb") as f:

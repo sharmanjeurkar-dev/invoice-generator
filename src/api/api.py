@@ -559,7 +559,10 @@ def user_confirmed_client_update_in_chat(
     if latest_reply_tokens & _EDIT_OR_NEGATION_WORDS:
         return False
 
-    return bool(latest_reply_tokens & _CONFIRMATION_WORDS)
+    return bool(
+        (latest_reply_tokens & _CONFIRMATION_WORDS)
+        or any(tok.startswith("yes") for tok in latest_reply_tokens)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -905,8 +908,13 @@ async def prompt_to_invoice_generator(
         "calculate and add GST if the user explicitly asks for it (e.g., 'with GST' or 'add 18% tax').\n"
         "</financial_calculation_rule>"
     )
+    firm_identity_context = (
+        f"\n\n<firm_identity>\nFIRM NAME: {firm_data.get('firm_name') or 'Law Firm'}\n"
+        "Always refer to this exact firm name in summaries and responses.\n</firm_identity>"
+    )
     enriched_prompt = (
         prompt_text
+        + firm_identity_context
         + client_directory_context
         + email_extraction_rule
         + financial_calculation_rule
@@ -947,6 +955,22 @@ async def prompt_to_invoice_generator(
     # BRANCH A: DRAFT INVOICE
     # =========================================================================
     if action == "draft_invoice":
+        # Deterministic guard: if the user only gave a partial/first name (missing surname)
+        # matching existing client(s) in the directory, ask for confirmation before drafting.
+        partial_matches = find_partial_only_client_matches(prompt_text, matched_clients)
+        if partial_matches:
+            options_list = ", ".join(partial_matches[:8])
+            return JSONResponse(
+                content={
+                    "status": "clarification",
+                    "message": (
+                        f"I found existing client(s) matching that partial name: {options_list}. "
+                        "Are you billing one of these clients (please reply with their full name), "
+                        "or is this a new client?"
+                    ),
+                }
+            )
+
         client_data = ai_json.get("client", {})
         address_obj = client_data.get("address", {})
 
@@ -1087,6 +1111,7 @@ async def prompt_to_invoice_generator(
                                 "pdf_file_path": pdf_file_path,
                                 "client_name": client_name,
                                 "sender_email": sender_email,
+                                "firm_name": firm_data.get("firm_name") or "Our Legal Firm",
                             },
                         )
                         mcp_text = "".join(
@@ -1200,6 +1225,7 @@ async def prompt_to_invoice_generator(
 
             analyst_prompt = (
                 "[SYSTEM NOTE: RAW FINANCIAL DATA]\n"
+                f"FIRM NAME: {firm_data.get('firm_name') or 'Law Firm'}\n"
                 f"<user_request>\n{prompt_text}\n</user_request>\n\n"
                 "<instruction>\n"
                 "Filter the summaries below based on the user's requested timeframe "
@@ -1401,6 +1427,7 @@ async def prompt_to_invoice_generator(
                                     "pdf_file_path": local_pdf_path,
                                     "client_name": client_name,
                                     "sender_email": sender_email,
+                                    "firm_name": firm_data.get("firm_name") or "Our Legal Firm",
                                 },
                             )
                             res_text = "".join(

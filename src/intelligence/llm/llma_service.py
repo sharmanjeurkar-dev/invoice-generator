@@ -22,7 +22,7 @@ from openai import OpenAI
 load_dotenv()
 
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
-DEFAULT_LLM_MODEL = "meta/llama-3.1-8b-instruct"
+DEFAULT_LLM_MODEL = os.getenv("NVIDIA_MODEL", "qwen/qwen4-35b-a3b")
 MAX_INFERENCE_RETRIES = 3
 
 llm_client = OpenAI(
@@ -79,6 +79,7 @@ def generate_json_for_invoice_from_prompt(user_query: str) -> Dict[str, Any]:
                 ],
                 temperature=0.1,
                 max_tokens=2048,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
             raw_model_output = (completion.choices[0].message.content or "").strip()
             break

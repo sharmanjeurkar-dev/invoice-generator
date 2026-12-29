@@ -371,7 +371,7 @@ class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
         async with self._create_http_client() as client:
             res = await client.get(
                 f"{GOOGLE_SHEETS_API_BASE_URL}/{workbook_id}/values/{encoded_range}",
-                params={"valueRenderOption": "FORMATTED_STRING"},
+                params={"valueRenderOption": "FORMATTED_VALUE"},
             )
             self._raise_for_google_api_error(res, f"read {tab_name} rows")
             raw_rows: List[List[Any]] = res.json().get("values", [])
