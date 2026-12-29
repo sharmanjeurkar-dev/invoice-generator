@@ -9,8 +9,9 @@ Purpose:
 Security Design:
     - Supabase ONLY stores login/team profiles (`public.profiles`, `public.firms`)
       and non-sensitive firm metadata (`public.firm_settings`).
-    - Only non-secret pointers (`storage_provider` and `workbook_id`) are stored
-      here so approved members of the same firm resolve the same shared sheet.
+    - Only non-secret pointers (`storage_provider`, `workbook_id`, and
+      `invoices_folder_id`) are stored here so approved members of the same firm
+      resolve the same shared Google Sheet and Google Drive Invoices folder.
     - OAuth access tokens, client directories, and financial transactions are
       NEVER stored in this database.
 """
@@ -44,13 +45,14 @@ def migrate_firm_settings_for_cloud_ledger() -> None:
     try:
         connection = psycopg2.connect(database_url, connect_timeout=15)
         with connection.cursor() as cursor:
-            # Add non-secret pointer columns for the firm's external ledger sheet.
-            # Defaults remain NULL until the firm admin connects Google Sheets in Settings.
+            # Add non-secret pointer columns for the firm's external ledger sheet
+            # and Google Drive invoice PDF archive folder.
             cursor.execute(
                 """
                 ALTER TABLE public.firm_settings
                 ADD COLUMN IF NOT EXISTS storage_provider TEXT,
-                ADD COLUMN IF NOT EXISTS workbook_id TEXT;
+                ADD COLUMN IF NOT EXISTS workbook_id TEXT,
+                ADD COLUMN IF NOT EXISTS invoices_folder_id TEXT;
                 """
             )
 
@@ -61,7 +63,7 @@ def migrate_firm_settings_for_cloud_ledger() -> None:
                 FROM information_schema.columns
                 WHERE table_schema = 'public'
                   AND table_name = 'firm_settings'
-                  AND column_name IN ('storage_provider', 'workbook_id')
+                  AND column_name IN ('storage_provider', 'workbook_id', 'invoices_folder_id')
                 ORDER BY column_name;
                 """
             )

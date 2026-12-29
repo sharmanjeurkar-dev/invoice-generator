@@ -210,20 +210,31 @@ class TransactionRecord(BaseModel):
         )
 
 
+class DrivePdfFileResult(BaseModel):
+    """Metadata returned when uploading or resolving an invoice PDF in the firm's cloud drive."""
+
+    file_id: str
+    file_name: str
+    web_view_link: str
+
+
 class WorkbookInitializationResult(BaseModel):
-    """Returned after creating or linking a firm's spreadsheet workbook."""
+    """Returned after creating or linking a firm's spreadsheet workbook and Drive PDF folder."""
 
     workbook_id: str
     workbook_url: str
     workbook_title: str
+    invoices_folder_id: Optional[str] = None
+    invoices_folder_url: Optional[str] = None
 
 
 class StorageConnectionContext(BaseModel):
     """
     Ephemeral per-request connection context built from HTTP request headers
-    and the firm's non-secret `workbook_id` in `firm_settings`.
+    and the firm's non-secret `workbook_id` / `invoices_folder_id` in `firm_settings`.
     """
 
     provider: SupportedStorageProvider = "google"
     access_token: str = Field(repr=False)  # Excluded from repr() to avoid accidental logging
     workbook_id: Optional[str] = None
+    invoices_folder_id: Optional[str] = None

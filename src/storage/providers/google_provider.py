@@ -13,8 +13,11 @@ Authentication & Zero-Access Privacy:
 """
 
 from typing import Any, Dict, List, Optional, Tuple
+import json
+import os
 import re
 from urllib.parse import quote
+import uuid
 
 import httpx
 
@@ -31,6 +34,7 @@ from src.storage.providers.models import (
     TRANSACTION_SHEET_HEADERS,
     TRANSACTION_SHEET_TAB_NAME,
     ClientRecord,
+    DrivePdfFileResult,
     StorageConnectionContext,
     TransactionRecord,
     TransactionType,
@@ -39,13 +43,58 @@ from src.storage.providers.models import (
 )
 
 GOOGLE_SHEETS_API_BASE_URL = "https://sheets.googleapis.com/v4/spreadsheets"
-DEFAULT_HTTP_TIMEOUT_SECONDS = 20.0
+GOOGLE_DRIVE_FILES_API_URL = "https://www.googleapis.com/drive/v3/files"
+GOOGLE_DRIVE_UPLOAD_API_URL = "https://www.googleapis.com/upload/drive/v3/files"
+DEFAULT_HTTP_TIMEOUT_SECONDS = 25.0
 
 # Ending spreadsheet column letters matching our header counts:
 # - `Clients` tab has 7 columns (client_id .. updated_at) -> Columns A through G
 # - `Transactions` tab has 8 columns (invoice_id .. created_at) -> Columns A through H
 CLIENT_TAB_END_COLUMN = "G"
 TRANSACTION_TAB_END_COLUMN = "H"
+
+
+def extract_google_drive_file_id(reference_or_url: Optional[str]) -> Optional[str]:
+    """
+    Extracts a Google Drive `file_id` from:
+      - `https://drive.google.com/file/d/<FILE_ID>/view`
+      - `https://drive.google.com/open?id=<FILE_ID>` or `uc?id=<FILE_ID>`
+      - A raw Google Drive file ID string (alphanumeric/dash/underscore, >= 15 chars, no `/` or `.pdf`)
+    Returns None if `reference_or_url` is blank or a legacy local/Supabase filename.
+    """
+    cleaned = (reference_or_url or "").strip()
+    if not cleaned:
+        return None
+
+    file_d_match = re.search(r"/file/d/([a-zA-Z0-9_-]{10,})", cleaned)
+    if file_d_match:
+        return file_d_match.group(1)
+
+    query_id_match = re.search(r"[?&]id=([a-zA-Z0-9_-]{10,})", cleaned)
+    if query_id_match:
+        return query_id_match.group(1)
+
+    # Raw Drive IDs never contain slashes or end with `.pdf`
+    if (
+        "/" not in cleaned
+        and not cleaned.lower().endswith(".pdf")
+        and re.fullmatch(r"[a-zA-Z0-9_-]{15,}", cleaned)
+    ):
+        return cleaned
+
+    return None
+
+
+def _escape_drive_query_literal(value: str) -> str:
+    """Escapes backslashes and single quotes inside Google Drive `q=` search literals."""
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _normalize_drive_folder_name(raw_name: Optional[str], fallback: str) -> str:
+    """Normalizes a firm, lawyer, or client display name into a clean Drive folder title."""
+    cleaned = re.sub(r"[\\/]+", "-", (raw_name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or fallback
 
 
 class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
@@ -118,7 +167,11 @@ class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
         if one was explicitly supplied).
         """
         if (self.connection_context.workbook_id or "").strip():
-            return await self.ensure_workbook_tabs_exist()
+            result = await self.ensure_workbook_tabs_exist()
+            folder_id = await self.ensure_invoices_folder_exists(firm_name or result.workbook_title)
+            result.invoices_folder_id = folder_id
+            result.invoices_folder_url = f"https://drive.google.com/drive/folders/{folder_id}"
+            return result
 
         clean_firm_title = (firm_name or "Law Firm").strip() or "Law Firm"
         workbook_title = f"{clean_firm_title} - Ledger"
@@ -173,10 +226,14 @@ class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
             )
             self._raise_for_google_api_error(header_res, "write initial column headers")
 
+        invoices_folder_id = await self.ensure_invoices_folder_exists(clean_firm_title)
+
         return WorkbookInitializationResult(
             workbook_id=spreadsheet_id,
             workbook_url=spreadsheet_url,
             workbook_title=workbook_title,
+            invoices_folder_id=invoices_folder_id,
+            invoices_folder_url=f"https://drive.google.com/drive/folders/{invoices_folder_id}",
         )
 
     async def ensure_workbook_tabs_exist(self) -> WorkbookInitializationResult:
@@ -527,3 +584,273 @@ class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
             if parsed_tx is not None:
                 transactions.append(parsed_tx)
         return transactions
+
+    # -----------------------------------------------------------------------
+    # Google Drive v3 Nested Folder Tree, Upload, Existing-File Linking & Download
+    # -----------------------------------------------------------------------
+
+    async def _find_or_create_drive_folder(
+        self,
+        http_client: httpx.AsyncClient,
+        folder_name: str,
+        parent_folder_id: Optional[str] = None,
+    ) -> str:
+        """
+        Finds an existing non-trashed Google Drive folder named `folder_name`
+        inside `parent_folder_id` (or anywhere at top level if `parent_folder_id`
+        is None) and reuses it; creates the folder only if it does not exist yet.
+        """
+        escaped_title = _escape_drive_query_literal(folder_name)
+        query_clauses = [
+            "mimeType = 'application/vnd.google-apps.folder'",
+            f"name = '{escaped_title}'",
+            "trashed = false",
+        ]
+        if parent_folder_id:
+            escaped_parent = _escape_drive_query_literal(parent_folder_id)
+            query_clauses.insert(0, f"'{escaped_parent}' in parents")
+
+        search_res = await http_client.get(
+            GOOGLE_DRIVE_FILES_API_URL,
+            params={
+                "q": " and ".join(query_clauses),
+                "fields": "files(id,name)",
+                "pageSize": 1,
+            },
+        )
+        self._raise_for_google_api_error(search_res, f"search Drive folder '{folder_name}'")
+        matched_folders = search_res.json().get("files", [])
+        if matched_folders:
+            return str(matched_folders[0]["id"])
+
+        create_body: Dict[str, Any] = {
+            "name": folder_name,
+            "mimeType": "application/vnd.google-apps.folder",
+        }
+        if parent_folder_id:
+            create_body["parents"] = [parent_folder_id]
+
+        create_res = await http_client.post(
+            GOOGLE_DRIVE_FILES_API_URL,
+            params={"fields": "id,name"},
+            json=create_body,
+        )
+        self._raise_for_google_api_error(create_res, f"create Drive folder '{folder_name}'")
+        return str(create_res.json()["id"])
+
+    async def ensure_invoices_folder_exists(self, firm_name: str) -> str:
+        """
+        Ensures the firm's root `<Firm Name> - Invoices` folder exists in Google
+        Drive (reusing `invoices_folder_id` if already linked or finding an
+        existing folder by name before creating a new one).
+        """
+        existing_folder_id = (self.connection_context.invoices_folder_id or "").strip()
+        clean_firm = _normalize_drive_folder_name(firm_name, fallback="Law Firm")
+        root_folder_title = f"{clean_firm} - Invoices"
+
+        async with self._create_http_client() as client:
+            if existing_folder_id:
+                check_res = await client.get(
+                    f"{GOOGLE_DRIVE_FILES_API_URL}/{existing_folder_id}",
+                    params={"fields": "id,trashed"},
+                )
+                if check_res.status_code == 200 and not check_res.json().get("trashed", False):
+                    return existing_folder_id
+
+            resolved_root_id = await self._find_or_create_drive_folder(
+                http_client=client,
+                folder_name=root_folder_title,
+                parent_folder_id=None,
+            )
+            self.connection_context.invoices_folder_id = resolved_root_id
+            return resolved_root_id
+
+    async def find_existing_invoice_pdf_in_drive(
+        self, invoice_id: str
+    ) -> Optional[DrivePdfFileResult]:
+        """
+        Searches the firm's Google Drive (across all `<User Name>/<Client Name>/`
+        subfolders) for an already-stored non-trashed PDF matching `invoice_id`.
+        """
+        cleaned_invoice_id = (invoice_id or "").strip()
+        if not cleaned_invoice_id:
+            return None
+
+        escaped_id = _escape_drive_query_literal(cleaned_invoice_id)
+        drive_query = (
+            f"mimeType = 'application/pdf' and name contains '{escaped_id}' and trashed = false"
+        )
+
+        async with self._create_http_client() as client:
+            res = await client.get(
+                GOOGLE_DRIVE_FILES_API_URL,
+                params={
+                    "q": drive_query,
+                    "orderBy": "modifiedTime desc",
+                    "fields": "files(id,name,webViewLink)",
+                    "pageSize": 1,
+                },
+            )
+            self._raise_for_google_api_error(res, "search existing invoice PDF in Google Drive")
+            files = res.json().get("files", [])
+            if files:
+                found = files[0]
+                fid: str = found["id"]
+                return DrivePdfFileResult(
+                    file_id=fid,
+                    file_name=found.get("name", f"{cleaned_invoice_id}.pdf"),
+                    web_view_link=found.get("webViewLink")
+                    or f"https://drive.google.com/file/d/{fid}/view",
+                )
+
+        return None
+
+    async def upload_invoice_pdf_to_drive(
+        self,
+        local_pdf_path: str,
+        pdf_filename: str,
+        firm_name: str = "Law Firm",
+        user_name: str = "User",
+        client_name: str = "Client",
+    ) -> DrivePdfFileResult:
+        """
+        Uploads `local_pdf_path` into the nested Google Drive folder structure:
+            `<Firm Name> - Invoices / <User Name> / <Client Name> / <pdf_filename>`
+
+        Reuses existing folders at every level (`Firm -> User -> Client`) and
+        updates the PDF in place if `pdf_filename` already exists inside `<Client Name>/`.
+        """
+        if not os.path.exists(local_pdf_path):
+            raise CloudStorageError("Generated PDF file was not found on local disk for Drive upload.")
+
+        with open(local_pdf_path, "rb") as pdf_file:
+            pdf_bytes = pdf_file.read()
+
+        # 1. Resolve Level 1: `<Firm Name> - Invoices`
+        firm_root_folder_id = await self.ensure_invoices_folder_exists(firm_name)
+        clean_user_folder = _normalize_drive_folder_name(user_name, fallback="User")
+        clean_client_folder = _normalize_drive_folder_name(client_name, fallback="Client")
+        escaped_filename = _escape_drive_query_literal(pdf_filename)
+
+        async with self._create_http_client() as client:
+            # 2. Resolve Level 2: `<Firm Name> - Invoices / <User Name>`
+            user_folder_id = await self._find_or_create_drive_folder(
+                http_client=client,
+                folder_name=clean_user_folder,
+                parent_folder_id=firm_root_folder_id,
+            )
+
+            # 3. Resolve Level 3: `<Firm Name> - Invoices / <User Name> / <Client Name>`
+            client_folder_id = await self._find_or_create_drive_folder(
+                http_client=client,
+                folder_name=clean_client_folder,
+                parent_folder_id=user_folder_id,
+            )
+
+            # 4. Check if `pdf_filename` already exists inside `<Client Name>/`
+            escaped_client_folder = _escape_drive_query_literal(client_folder_id)
+            existing_query = (
+                f"'{escaped_client_folder}' in parents and mimeType = 'application/pdf' "
+                f"and name = '{escaped_filename}' and trashed = false"
+            )
+            check_res = await client.get(
+                GOOGLE_DRIVE_FILES_API_URL,
+                params={"q": existing_query, "fields": "files(id,name,webViewLink)", "pageSize": 1},
+            )
+            self._raise_for_google_api_error(check_res, "check existing invoice PDF in client folder")
+            existing_files = check_res.json().get("files", [])
+
+            if existing_files:
+                existing_id: str = existing_files[0]["id"]
+                update_res = await client.patch(
+                    f"{GOOGLE_DRIVE_UPLOAD_API_URL}/{existing_id}",
+                    params={"uploadType": "media", "fields": "id,name,webViewLink"},
+                    headers={
+                        "Authorization": f"Bearer {self.connection_context.access_token}",
+                        "Content-Type": "application/pdf",
+                    },
+                    content=pdf_bytes,
+                )
+                self._raise_for_google_api_error(update_res, "update invoice PDF in Google Drive")
+                updated_meta = update_res.json()
+                file_id = updated_meta["id"]
+                return DrivePdfFileResult(
+                    file_id=file_id,
+                    file_name=updated_meta.get("name", pdf_filename),
+                    web_view_link=updated_meta.get("webViewLink")
+                    or f"https://drive.google.com/file/d/{file_id}/view",
+                )
+
+            # 5. Upload new PDF inside `<Client Name>/`
+            boundary = f"ledger_pdf_{uuid.uuid4().hex}"
+            metadata_json = json.dumps(
+                {
+                    "name": pdf_filename,
+                    "mimeType": "application/pdf",
+                    "parents": [client_folder_id],
+                }
+            ).encode("utf-8")
+
+            multipart_body = (
+                f"--{boundary}\r\n"
+                "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+            ).encode("utf-8") + metadata_json + (
+                f"\r\n--{boundary}\r\n"
+                "Content-Type: application/pdf\r\n\r\n"
+            ).encode("utf-8") + pdf_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+            upload_res = await client.post(
+                GOOGLE_DRIVE_UPLOAD_API_URL,
+                params={"uploadType": "multipart", "fields": "id,name,webViewLink"},
+                headers={
+                    "Authorization": f"Bearer {self.connection_context.access_token}",
+                    "Content-Type": f"multipart/related; boundary={boundary}",
+                },
+                content=multipart_body,
+            )
+            self._raise_for_google_api_error(upload_res, "upload invoice PDF to Google Drive")
+            created_meta = upload_res.json()
+            created_id: str = created_meta["id"]
+
+        return DrivePdfFileResult(
+            file_id=created_id,
+            file_name=created_meta.get("name", pdf_filename),
+            web_view_link=created_meta.get("webViewLink")
+            or f"https://drive.google.com/file/d/{created_id}/view",
+        )
+
+    async def download_invoice_pdf_from_drive(
+        self,
+        file_reference_or_url: str,
+        destination_local_path: str,
+        invoice_id_fallback: Optional[str] = None,
+    ) -> str:
+        """
+        Downloads an invoice PDF from the firm's Google Drive to `destination_local_path`.
+        Accepts a full Google Drive link (`https://drive.google.com/file/d/<ID>/view`),
+        a raw Drive file ID, or automatically searches Drive by `invoice_id_fallback`
+        if the sheet row only had a bare filename or empty reference.
+        """
+        resolved_file_id = extract_google_drive_file_id(file_reference_or_url)
+
+        if not resolved_file_id and invoice_id_fallback:
+            discovered = await self.find_existing_invoice_pdf_in_drive(invoice_id_fallback)
+            if discovered is not None:
+                resolved_file_id = discovered.file_id
+
+        if not resolved_file_id:
+            raise CloudStorageError(
+                "Could not locate a Google Drive PDF link or matching Drive file for this invoice."
+            )
+
+        async with self._create_http_client() as client:
+            download_res = await client.get(
+                f"{GOOGLE_DRIVE_FILES_API_URL}/{resolved_file_id}",
+                params={"alt": "media"},
+            )
+            self._raise_for_google_api_error(download_res, "download invoice PDF from Google Drive")
+
+        with open(destination_local_path, "wb") as output_file:
+            output_file.write(download_res.content)
+
+        return destination_local_path

@@ -1,14 +1,33 @@
+"""
+Ledger FastAPI Backend Microservice.
+
+Architecture Split:
+    - Supabase PostgreSQL (`DB_URL`): Used ONLY for user/team management
+      (`public.profiles`), firm branding/bank details, invoice/expense sequence
+      counters, and non-secret spreadsheet pointers (`public.firm_settings`).
+    - Firm Cloud Spreadsheet (`BaseFirmStorageProvider`, currently Google Sheets):
+      Stores 100% of confidential client directories (`Clients` tab) and
+      financial ledger entries (`Transactions` tab) using the lawyer's
+      per-request OAuth access token (`X-Storage-Token` header).
+
+Zero-PII Logging Policy:
+    Client names, addresses, email addresses, OAuth tokens, and financial
+    amounts are never printed to stdout/CloudWatch logs.
+"""
+
 import asyncio
+import base64
+import json
 import os
 import re
 import sys
 import uuid
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import anyio
-import asyncpg  # asyncpg used
+import asyncpg
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from mangum import Mangum
@@ -17,20 +36,99 @@ from mcp.client.stdio import stdio_client
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
-script_dir = os.path.dirname(os.path.abspath(__file__))
-project_root = os.path.abspath(os.path.join(script_dir, ".."))
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
+# Ensure both repository root and `src/` are importable in local dev and AWS Lambda
+current_script_dir = os.path.dirname(os.path.abspath(__file__))
+src_root_dir = os.path.abspath(os.path.join(current_script_dir, ".."))
+repo_root_dir = os.path.abspath(os.path.join(current_script_dir, "..", ".."))
+for candidate_path in (repo_root_dir, src_root_dir):
+    if candidate_path not in sys.path:
+        sys.path.insert(0, candidate_path)
 
-from intelligence.llm.llma_service import generate_json_for_invoice_from_prompt
 from src.document.invoice_storage import (
-    download_invoice_pdf,
-    upload_invoice_pdf,
+    download_invoice_pdf_from_firm_drive,
+    find_existing_drive_invoice_pdf,
+    save_invoice_pdf_to_firm_drive,
 )
 from src.document.Pdf_generator import generate_invoice_pdf
+from src.intelligence.llm.llma_service import generate_json_for_invoice_from_prompt
+from src.storage.providers.analytics import build_financial_analysis_summary
+from src.storage.providers.base import (
+    BaseFirmStorageProvider,
+    CloudStorageError,
+    StorageAuthenticationError,
+    StorageRateLimitError,
+    WorkbookNotConfiguredError,
+)
+from src.storage.providers.factory import create_firm_storage_provider
+from src.storage.providers.google_provider import extract_google_drive_file_id
+from src.storage.providers.models import (
+    ClientRecord,
+    StorageConnectionContext,
+    SupportedStorageProvider,
+    TransactionRecord,
+)
+
+load_dotenv()
+DATABASE_URL = os.getenv("DATABASE_URL")
+PDF_RENDER_SEMAPHORE = asyncio.Semaphore(3)
+
+# Generic corporate/legal words excluded when checking for partial first-name matches
+_COMMON_NAME_STOPWORDS = {
+    "legal",
+    "law",
+    "firm",
+    "india",
+    "pvt",
+    "ltd",
+    "llp",
+    "inc",
+    "corp",
+    "company",
+    "services",
+    "associates",
+    "partners",
+    "solutions",
+    "enterprises",
+    "group",
+    "the",
+    "and",
+    "for",
+    "bill",
+    "invoice",
+    "draft",
+    "client",
+}
+
+# Affirmative words indicating the user confirmed an inferred client update in chat
+_CONFIRMATION_WORDS = {"yes", "yep", "yeah", "save", "confirm", "confirmed", "sure", "ok", "okay", "proceed"}
+
+# Words indicating the user is requesting a tweak/edit rather than finalizing the save
+_EDIT_OR_NEGATION_WORDS = {
+    "no",
+    "not",
+    "wait",
+    "but",
+    "except",
+    "instead",
+    "change",
+    "edit",
+    "modify",
+    "update",
+    "fix",
+    "actually",
+    "wrong",
+    "make",
+    "replace",
+    "add",
+    "remove",
+}
 
 
-# invoice
+# ---------------------------------------------------------------------------
+# Request & Domain Payload Schemas
+# ---------------------------------------------------------------------------
+
+
 class AddressModel(BaseModel):
     line1: str
     line2: Optional[str] = None
@@ -67,8 +165,7 @@ class PromptRequestModel(BaseModel):
     user_name: Optional[str] = "User"
 
 
-# Firm settings
-class FirmSettings(BaseModel):
+class FirmSettingsModel(BaseModel):
     firm_name: str
     address_line1: Optional[str] = None
     address_line2: Optional[str] = None
@@ -81,11 +178,34 @@ class FirmSettings(BaseModel):
     contact_number: Optional[str] = None
     contact_email: Optional[str] = None
     bank_branch: Optional[str] = None
+    storage_provider: Optional[str] = None
+    workbook_id: Optional[str] = None
+    invoices_folder_id: Optional[str] = None
 
+
+class InitializeStorageRequestModel(BaseModel):
+    provider: SupportedStorageProvider = "google"
+    existing_workbook_id: Optional[str] = None
+    existing_invoices_folder_id: Optional[str] = None
+    firm_name: Optional[str] = None
+
+
+class ConfirmClientSaveRequestModel(BaseModel):
+    name: str
+    address_line1: str
+    address_line2: Optional[str] = ""
+    address_line3: Optional[str] = ""
+    email: Optional[str] = None
+    overwrite_existing: bool = False
+
+
+# ---------------------------------------------------------------------------
+# FastAPI App & CORS Setup
+# ---------------------------------------------------------------------------
 
 app = FastAPI(
     title="Ledger",
-    description="Internal microservice for invoice generator",
+    description="Zero-DB cloud-spreadsheet microservice for legal billing and reporting",
 )
 
 app.add_middleware(
@@ -100,858 +220,463 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Email-Status", "Content-Disposition"],
+    expose_headers=[
+        "X-Email-Status",
+        "X-Pending-Client-Save",
+        "X-Drive-Invoice-Url",
+        "Content-Disposition",
+    ],
 )
 
-load_dotenv()
-DB_URL = os.getenv("DATABASE_URL")
-PDF_SEMAPHORE = asyncio.Semaphore(3)
 handler = Mangum(app=app)
 
 
-@app.post("/api/firms/{firm_id}/users/{target_user_id}/approve")
-async def approve_user(firm_id: str, target_user_id: str):
+# ---------------------------------------------------------------------------
+# Internal Helpers (Supabase Connection, Prefix Formatting, Prompt Rules)
+# ---------------------------------------------------------------------------
+
+
+async def open_supabase_connection() -> asyncpg.Connection:
+    """
+    Opens a Supabase PostgreSQL connection with `statement_cache_size=0` so
+    PgBouncer transaction pooling (port 6543) never raises prepared-statement errors.
+    """
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL environment variable is not configured.")
+    return await asyncpg.connect(DATABASE_URL, statement_cache_size=0)
+
+
+def sanitize_filename_segment(raw_label: str, fallback: str) -> str:
+    """Converts a full firm or client name into a clean, filesystem-safe filename segment."""
+    cleaned = re.sub(r"[^a-zA-Z0-9_\-]", "_", (raw_label or "").strip())
+    collapsed = re.sub(r"_+", "_", cleaned).strip("_")
+    return collapsed or fallback
+
+
+async def fetch_firm_settings_row(firm_id: str) -> Dict[str, Any]:
+    """Fetches non-sensitive firm metadata from Supabase `public.firm_settings`."""
+    connection = await open_supabase_connection()
     try:
-        if firm_id and target_user_id:
-            conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-            update = await conn.fetchrow(
-                "UPDATE profiles "
-                "SET status = 'approved' "
-                "WHERE firm_id = $1::uuid AND id = $2::uuid "
-                "RETURNING status;",
-                firm_id,
-                target_user_id,
-            )
-        await conn.close()
-        if update and update["status"] == "approved":
-            print(f"✅ User {target_user_id} approved")
+        record = await connection.fetchrow(
+            "SELECT * FROM public.firm_settings WHERE id = $1::uuid",
+            firm_id,
+        )
+        return dict(record) if record else {}
+    finally:
+        await connection.close()
+
+
+def resolve_storage_provider_for_request(
+    firm_settings: Dict[str, Any],
+    header_access_token: Optional[str],
+    header_provider: Optional[str],
+) -> BaseFirmStorageProvider:
+    """
+    Builds a per-request `BaseFirmStorageProvider` from the lawyer's short-lived
+    `X-Storage-Token` HTTP header and the firm's saved `workbook_id`.
+    """
+    configured_provider = (
+        header_provider
+        or firm_settings.get("storage_provider")
+        or "google"
+    ).strip().lower()
+
+    if configured_provider != "google":
+        raise CloudStorageError(
+            f"Only Google Sheets ('google') is enabled right now (got '{configured_provider}')."
+        )
+
+    context = StorageConnectionContext(
+        provider="google",
+        access_token=(header_access_token or "").strip(),
+        workbook_id=firm_settings.get("workbook_id"),
+        invoices_folder_id=firm_settings.get("invoices_folder_id"),
+    )
+    return create_firm_storage_provider(context)
+
+
+def translate_storage_error_to_json_response(error: CloudStorageError) -> JSONResponse:
+    """Maps typed cloud-storage errors into structured HTTP responses for the UI."""
+    if isinstance(error, StorageAuthenticationError):
+        return JSONResponse(
+            status_code=401,
+            content={
+                "status": "error",
+                "code": "STORAGE_AUTH_REQUIRED",
+                "detail": str(error),
+                "message": str(error),
+            },
+        )
+    if isinstance(error, WorkbookNotConfiguredError):
+        return JSONResponse(
+            status_code=428,
+            content={
+                "status": "error",
+                "code": "WORKBOOK_NOT_CONFIGURED",
+                "detail": str(error),
+                "message": str(error),
+            },
+        )
+    if isinstance(error, StorageRateLimitError):
+        return JSONResponse(
+            status_code=429,
+            content={
+                "status": "error",
+                "code": "STORAGE_RATE_LIMITED",
+                "detail": str(error),
+                "message": str(error),
+            },
+        )
+    return JSONResponse(
+        status_code=502,
+        content={
+            "status": "error",
+            "code": "STORAGE_PROVIDER_ERROR",
+            "detail": str(error),
+            "message": str(error),
+        },
+    )
+
+
+def strip_system_notes_from_prompt(raw_prompt: str) -> str:
+    """Removes trailing `[SYSTEM NOTE: ...]` metadata blocks when inspecting user text."""
+    return raw_prompt.split("[SYSTEM NOTE:")[0].strip()
+
+
+def extract_latest_user_reply(raw_prompt: str) -> str:
+    """Extracts the user's most recent message turn from multi-turn prompt text."""
+    conversational_body = strip_system_notes_from_prompt(raw_prompt)
+    marker = "User answered:"
+    if marker in conversational_body:
+        return conversational_body.rsplit(marker, 1)[-1].strip()
+    return conversational_body
+
+
+def find_partial_only_client_matches(
+    raw_prompt: str, candidate_clients: List[ClientRecord]
+) -> List[str]:
+    """
+    Detects when the user typed a partial/first name without a surname (e.g.,
+    "Sanjay") that partially matches one or more multi-word clients in the sheet
+    (e.g., "Sanjay Jeurkar", "Sanjay Mehta"), while NO full client name was
+    explicitly stated anywhere in the conversation.
+    """
+    cleaned_conversation = strip_system_notes_from_prompt(raw_prompt).lower()
+    if not cleaned_conversation:
+        return []
+
+    # If ANY saved client's full name already appears verbatim in the conversation,
+    # the lawyer has already disambiguated who they mean.
+    for client in candidate_clients:
+        full_name_lower = client.name.strip().lower()
+        if full_name_lower and full_name_lower in cleaned_conversation:
+            return []
+
+    prompt_tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", cleaned_conversation)
+        if len(tok) >= 3 and tok not in _COMMON_NAME_STOPWORDS
+    }
+
+    ambiguous_client_names: List[str] = []
+    for client in candidate_clients:
+        client_words = [
+            tok
+            for tok in re.findall(r"[a-z0-9]+", client.name.lower())
+            if len(tok) >= 3 and tok not in _COMMON_NAME_STOPWORDS
+        ]
+        # Only flag multi-word names where at least one name token matched,
+        # meaning a surname or company suffix was omitted by the user.
+        if len(client_words) >= 2 and any(word in prompt_tokens for word in client_words):
+            ambiguous_client_names.append(client.name.strip())
+
+    return ambiguous_client_names
+
+
+def build_client_directory_prompt_context(
+    raw_prompt: str, matched_clients: List[ClientRecord]
+) -> str:
+    """
+    Formats known clients from Google Sheets into `<database_context>` for the
+    LLM and injects a disambiguation rule whenever only a partial/first name was given.
+    """
+    if not matched_clients:
+        return ""
+
+    directory_lines: List[str] = []
+    for client in matched_clients:
+        full_address = ", ".join(
+            part.strip()
+            for part in (client.address_line1, client.address_line2, client.address_line3)
+            if part and part.strip()
+        )
+        email_suffix = f" | Email: {client.email}" if client.email else ""
+        if full_address:
+            directory_lines.append(f"- {client.name}: {full_address}{email_suffix}")
+
+    if not directory_lines:
+        return ""
+
+    context_block = (
+        "\n\n<database_context>\n"
+        "KNOWN CLIENT DIRECTORY:\n"
+        + "\n".join(directory_lines)
+        + "\n</database_context>\n"
+        "SYSTEM RULE: If the user specifies an exact client from <database_context>, "
+        "extract their exact saved address for the JSON."
+    )
+
+    partial_candidates = find_partial_only_client_matches(raw_prompt, matched_clients)
+    if partial_candidates:
+        options_str = ", ".join(f"'{name}'" for name in partial_candidates[:10])
+        context_block += (
+            "\n\n<partial_client_name_rule>\n"
+            f"IMPORTANT: The user mentioned a partial name (missing surname or full title) "
+            f"that partially matches existing directory client(s): [{options_str}]. "
+            "If the user is trying to draft an invoice or update a client and has NOT "
+            "explicitly provided a brand-new full address for a new person, YOU MUST NOT "
+            "guess! Output a clarification JSON asking whether they mean one of these "
+            f"existing clients ({options_str}) or a different/new client.\n"
+            "</partial_client_name_rule>"
+        )
+
+    return context_block
+
+
+def determine_pending_client_save_payload(
+    existing_clients: List[ClientRecord],
+    drafted_name: str,
+    line1: str,
+    line2: str,
+    line3: str,
+    drafted_email: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Checks whether the client details inferred during `draft_invoice` are either
+    brand-new (not yet in the firm's `Clients` sheet) or contain newly inferred
+    contact fields so the UI can ask the user before saving to Google Sheets.
+    """
+    normalized_target = (drafted_name or "").strip().lower()
+    if not normalized_target or not line1.strip():
+        return None
+
+    matched_existing: Optional[ClientRecord] = None
+    for client in existing_clients:
+        if client.name.strip().lower() == normalized_target:
+            matched_existing = client
+            break
+
+    if matched_existing is None:
+        return {
+            "is_new_client": True,
+            "name": drafted_name.strip(),
+            "address_line1": line1.strip(),
+            "address_line2": line2.strip(),
+            "address_line3": line3.strip(),
+            "email": (drafted_email or "").strip() or None,
+        }
+
+    # Check if a new email or updated address was inferred during this discussion
+    existing_addr_tuple = (
+        matched_existing.address_line1.strip().lower(),
+        matched_existing.address_line2.strip().lower(),
+        matched_existing.address_line3.strip().lower(),
+    )
+    drafted_addr_tuple = (
+        line1.strip().lower(),
+        line2.strip().lower(),
+        line3.strip().lower(),
+    )
+    has_new_email = bool(drafted_email and drafted_email.strip()) and (
+        (matched_existing.email or "").strip().lower() != drafted_email.strip().lower()
+    )
+    has_different_address = existing_addr_tuple != drafted_addr_tuple
+
+    if has_new_email or has_different_address:
+        return {
+            "is_new_client": False,
+            "name": matched_existing.name,
+            "address_line1": line1.strip(),
+            "address_line2": line2.strip(),
+            "address_line3": line3.strip(),
+            "email": (drafted_email or "").strip() or matched_existing.email,
+        }
+
+    return None
+
+
+def build_client_update_preview_message(
+    client_name: str, line1: str, line2: str, line3: str, new_email: Optional[str]
+) -> str:
+    """Builds the deterministic preview message shown before overwriting a client row."""
+    formatted_addr = ", ".join(part for part in (line1, line2, line3) if part) or "(unchanged)"
+    email_preview = f"\n• Email: {new_email}" if new_email else ""
+    return (
+        f"From our discussion, I inferred these details for {client_name}:\n"
+        f"• Address: {formatted_addr}{email_preview}\n\n"
+        "Should I save these updated details to your Clients sheet? "
+        "(Reply 'Yes' to confirm, or tell me any changes)"
+    )
+
+
+def user_confirmed_client_update_in_chat(
+    raw_prompt: str,
+    client_name: str,
+    line1: str,
+    line2: str,
+    line3: str,
+    new_email: Optional[str],
+) -> bool:
+    """
+    Returns True ONLY when:
+      1. The immediately preceding AI message displayed the exact same preview
+         for `(client_name, line1, line2, line3, new_email)` (meaning the user did
+         not tweak any address/email field in their latest turn), AND
+      2. The user's latest reply contains an affirmative confirmation word and
+         no modification/negation words (like "Ok wait, change floor to 5").
+    """
+    cleaned_prompt = strip_system_notes_from_prompt(raw_prompt)
+    expected_preview = build_client_update_preview_message(
+        client_name, line1, line2, line3, new_email
+    )
+
+    # Check the most recent `AI asked:` turn so stale confirmations never misfire
+    if "AI asked:" not in cleaned_prompt:
+        return False
+    last_ai_segment = cleaned_prompt.rsplit("AI asked:", 1)[-1]
+    last_ai_message = last_ai_segment.split("\nUser answered:", 1)[0].strip()
+
+    if last_ai_message != expected_preview:
+        return False
+
+    latest_reply_lower = extract_latest_user_reply(raw_prompt).lower()
+    latest_reply_tokens = set(re.findall(r"[a-z]+", latest_reply_lower))
+
+    if latest_reply_tokens & _EDIT_OR_NEGATION_WORDS:
+        return False
+
+    return bool(latest_reply_tokens & _CONFIRMATION_WORDS)
+
+
+# ---------------------------------------------------------------------------
+# Team & Firm Settings Endpoints (Kept on Supabase)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/firms/{firm_id}/users/{target_user_id}/approve")
+async def approve_team_member(firm_id: str, target_user_id: str):
+    """Approves a pending lawyer profile within the given firm."""
+    connection = None
+    try:
+        if not firm_id or not target_user_id:
+            return {"status": "error", "message": "Firm ID and user ID are required."}
+
+        connection = await open_supabase_connection()
+        updated_row = await connection.fetchrow(
+            """
+            UPDATE public.profiles
+            SET status = 'approved'
+            WHERE firm_id = $1::uuid AND id = $2::uuid
+            RETURNING status;
+            """,
+            firm_id,
+            target_user_id,
+        )
+        if updated_row and updated_row["status"] == "approved":
             return {"status": "success", "message": "User approved"}
-        else:
-            print("⚠️ User couldn't be updated (IDs might not match)")
-            return {"status": "error", "message": "Could not update user."}
-    except Exception as e:
-        return {"error": str(e)}
+        return {"status": "error", "message": "Could not update user."}
+    except Exception as error:
+        return {"status": "error", "error": str(error)}
+    finally:
+        if connection is not None:
+            await connection.close()
 
 
 @app.get("/api/firms/{firm_id}/team")
-async def get_users(firm_id: str):
+async def list_firm_team_members(firm_id: str):
+    """Lists all user profiles associated with `firm_id` for the Admin Team page."""
+    connection = None
     try:
-        if firm_id:
-            print("Opened firm admin dashboard and loading all the users")
-            conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-            users_pending = await conn.fetch(
-                "SELECT id, full_name, email, role, status FROM profiles WHERE firm_id = $1::uuid",
-                firm_id,
-            )
-            await conn.close()
-            if users_pending:
-                return [dict(row) for row in users_pending]
+        if not firm_id:
+            return []
+        connection = await open_supabase_connection()
+        team_rows = await connection.fetch(
+            """
+            SELECT id, full_name, email, role, status
+            FROM public.profiles
+            WHERE firm_id = $1::uuid
+            ORDER BY created_at ASC;
+            """,
+            firm_id,
+        )
+        return [dict(row) for row in team_rows] if team_rows else []
+    except Exception as error:
+        print(f"⚠️ Failed to load team members: {type(error).__name__}")
         return []
-
-    except Exception as e:
-        print(f"Error couldnt load users: {e}")
-        return []
+    finally:
+        if connection is not None:
+            await connection.close()
 
 
 @app.get("/api/firms/{firm_id}/get-next-invoice-id")
 async def get_next_invoice_id(firm_id: str):
+    """Atomically increments and formats the firm's next invoice sequence number."""
+    connection = None
     try:
-        # asyncpg used
-        conn = await asyncpg.connect(DB_URL)
-        # asyncpg used
-        result = await conn.fetchrow(
+        connection = await open_supabase_connection()
+        result = await connection.fetchrow(
             """
-            UPDATE firm_settings 
-            SET next_invoice_number = next_invoice_number + 1 
-            WHERE id = $1::uuid 
+            UPDATE public.firm_settings
+            SET next_invoice_number = COALESCE(next_invoice_number, 1) + 1
+            WHERE id = $1::uuid
             RETURNING next_invoice_number - 1, firm_name;
             """,
             firm_id,
         )
-
         if result:
-            next_val = result[0]
-            firm_name = result[1] or "INV"
+            sequence_number = result[0] or 1
         else:
-            # Fallback if a brand new user hasn't saved their settings yet
-            next_val = 1
-            firm_name = "Unknown Firm"
-
-        # asyncpg used
-        await conn.close()
-
-        words = firm_name.strip().split()
-        if len(words) >= 2:
-            prefix = (words[0][0] + words[1][0]).upper()
-        elif len(words) == 1:
-            prefix = words[0][:3].upper()
-        else:
-            prefix = "INV"
-
-        formatted_number = str(next_val).zfill(3)
-
-        # Injects -INV- between the firm prefix and the number
-        return {"invoice_id": f"{prefix}-INV-{formatted_number}"}
-    except Exception as e:
-        return {"error": str(e)}
-
-
-@app.post("/api/firms/{firm_id}/prompt-to-invoice", response_model=None)
-async def prompt_to_invoice_generator(firm_id: str, response: PromptRequestModel):
-    invoice_id = str(uuid.uuid4())[:8]
-    expense_id = str(uuid.uuid4())[:8]
-    prompt = str(response.prompt)
-    user_id = response.user_id
-
-    client_directory_text = ""
-    print(f"🔍 DEBUG: API called with firm_id: {firm_id}")
-    try:
-        # asyncpg used
-        conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-        # asyncpg used
-        clients = await conn.fetch(
-            """
-            SELECT name, address_line1, address_line2, address_line3 
-            FROM clients 
-            WHERE firm_id = $1::uuid 
-            AND (
-                $2 ILIKE '%' || name || '%'  -- Checks if the client's name is inside the prompt
-                OR name ILIKE '%' || $2 || '%' 
-            )
-            UNION
-            SELECT name, address_line1, address_line2, address_line3 
-            FROM clients 
-            WHERE firm_id = $1::uuid 
-            ORDER BY name 
-            LIMIT 50; 
-            """,
-            firm_id,
-            prompt,  # Pass the raw user text directly to PostgreSQL!
-        )
-        print(f"🔍 DEBUG: Found {len(clients)} clients for this firm.")
-        if clients:
-            directory_list = []
-            for c in clients:
-                name = c[0]
-                l1 = c[1] if c[1] else ""
-                l2 = c[2] if c[2] else ""
-                full_addr = f"{l1}, {l2}".strip(", ")
-
-                if full_addr:
-                    directory_list.append(f"- {name}: {full_addr}")
-
-            client_directory_text = (
-                "\n\n<database_context>\n"
-                "KNOWN CLIENT DIRECTORY:\n"
-                + "\n".join(directory_list)
-                + "\n</database_context>\n"
-                "SYSTEM RULE: If the requested client is in the <database_context> above, you MUST extract their exact address for the JSON."
-            )
-
-        # asyncpg used
-        await conn.close()
-    except Exception as e:
-        print(f"⚠️ Could not fetch client directory: {e}")
-        pass
-
-    email_enforcement = (
-        "\n\n<email_extraction_rule>\n"
-        "If the user provides an email address anywhere in their request, you MUST extract it and place it in the 'client.email' field of your JSON response. Do not leave it null if an email is present.\n"
-        "</email_extraction_rule>"
-    )
-    financial_enforcement = (
-        "\n\n<financial_calculation_rule>\n"
-        "By default, set 'gst' to 0.0 and ensure 'total' equals 'subtotal'. ONLY calculate and add GST if the user explicitly asks for it (e.g., 'with GST' or 'add 18% tax').\n"
-        "</financial_calculation_rule>"
-    )
-    enriched_prompt = (
-        prompt + client_directory_text + email_enforcement + financial_enforcement
-    )
-    print("🧠 Sending prompt + client directory to Pass 1...")
-
-    try:
-        llm_response = await anyio.to_thread.run_sync(
-            generate_json_for_invoice_from_prompt, enriched_prompt
-        )
-    except Exception as e:
-        print(f"LLM Error: {e}")
-        raise HTTPException(status_code=500, detail="failed to generate Ai response")
-
-    if llm_response["status"] == "clarification":
-        print("🟡 AI requested clarification. Sending back to UI.")
-        return JSONResponse(
-            content={"status": "clarification", "message": llm_response["message"]}
-        )
-
-    ai_json = llm_response.get("data", {})
-    if ai_json.get("status") == "clarification":
-        return JSONResponse(
-            content={"status": "clarification", "message": ai_json["message"]}
-        )
-
-    action = ai_json.get("action", "draft_invoice")
-
-    # --- DRAFT INVOICE MODE ---
-    if action == "draft_invoice":
-        client_data = ai_json.get("client", {})
-        address = client_data.get("address", {})
-
-        if not address.get("line1"):
-            print(
-                "🛡️ Python caught a null address hallucination! Forcing clarification."
-            )
-            return JSONResponse(
-                content={
-                    "status": "clarification",
-                    "message": "I don't have an address on file for this client. Could you please provide their full address?",
-                }
-            )
-
-        client_name = client_data.get("name")
-        client_email = client_data.get("email")
-        line1 = address.get("line1", "")
-        line2 = address.get("line2", "")
-        line3 = address.get("line3", "")
-
-        if client_name and line1:
-            try:
-                conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-                # Use fetchrow and RETURNING to see if it actually inserted
-                inserted_row = await conn.fetchrow(
-                    """
-                    INSERT INTO clients 
-                    (firm_id, created_by, name, address_line1, address_line2, address_line3,email) 
-                    VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6. $7)
-                    ON CONFLICT DO NOTHING
-                    RETURNING name;
-                    """,
-                    firm_id,
-                    user_id,
-                    client_name,
-                    line1,
-                    line2,
-                    line3,
-                    client_email,
-                )
-
-                if inserted_row:
-                    print(f"✅ Successfully learned a new client: {client_name}!")
-                else:
-                    print(f"🔄 Used existing client profile for: {client_name}")
-
-                await conn.close()
-            except Exception as e:
-                print(f"⚠️ Failed to auto-save client background task: {e}")
-
-        print("✅ Validating AI output structure...")
-        try:
-            validating_payload = InvoicePayloadModel(**llm_response["data"])
-        except Exception as e:
-            print(f"Validation Error: {e}")
-            raise HTTPException(status_code=500, detail="Invalid format generated.")
-
-        invoice_dict = validating_payload.model_dump()
-
-        invoice_id = invoice_dict.get("invoice_number", "")
-        if (
-            not invoice_id
-            or invoice_id == "."
-            or len(invoice_id) <= 2
-            or invoice_id == "PENDING-ID"
-        ):
-            print("⚠️ AI sent PENDING-ID! Fetching official ID from database...")
-
-            safe_id_data = await get_next_invoice_id(firm_id)
-
-            # If the database errored out, we catch it gracefully
-            if "error" in safe_id_data:
-                print(f"🚨 DB Error caught in interceptor: {safe_id_data['error']}")
-                invoice_id = f"SYS-INV-{str(uuid.uuid4())[:3]}"
-            else:
-                # Successfully grabs PL-INV-002
-                invoice_id = safe_id_data["invoice_id"]
-
-            invoice_dict["invoice_number"] = invoice_id
-
-        inv_name = invoice_dict["client"]["name"]
-
-        safe_inv_name = re.sub(r"[^a-zA-Z0-9_\-]", "_", inv_name.strip())
-
-        # Now it will be Autobahn_Trucking_PL-INV-001.pdf
-        output_filename = f"{safe_inv_name}_{invoice_id}.pdf"
-
-        address_data = invoice_dict["client"]["address"]
-        for key in ["line1", "line2", "line3"]:
-            if address_data.get(key) is None:
-                address_data[key] = ""
-
-        print("🖨️  Sending AI data to Playwright engine...")
-
-        try:
-            print("🖨️  Fetching Firm Settings and sending data to Playwright engine...")
-
-            # asyncpg used
-            conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-            # asyncpg used
-            firm_data_record = await conn.fetchrow(
-                "SELECT * FROM firm_settings WHERE id = $1::uuid", firm_id
-            )
-
-            # asyncpg used
-            if not firm_data_record:
-                firm_data = {"firm_name": "Unknown Firm"}
-            else:
-                firm_data = dict(firm_data_record)
-
-            # asyncpg used
-            await conn.close()
-
-            async with PDF_SEMAPHORE:
-                await anyio.to_thread.run_sync(
-                    generate_invoice_pdf,
-                    invoice_dict,
-                    firm_data,
-                    response.user_name,
-                    output_filename,
-                )
-        except Exception as e:
-            print(f"PDF Generation error {e}")
-            raise HTTPException(status_code=500, detail="Pdf couldnt be generated")
-
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        project_root = os.path.abspath(os.path.join(current_dir, "..", ".."))
-        output_dir = "/tmp" if os.getenv("AWS_LAMBDA_FUNCTION_NAME") else project_root
-        file_path = os.path.join(output_dir, output_filename)
-        email_status_msg = None
-
-        if not os.path.exists(file_path):
-            raise HTTPException(
-                status_code=500, detail="PDF was not created successfully"
-            )
-
-        invoice_id_for_storage = invoice_dict.get("invoice_number", "INV-UNKNOWN")
-        try:
-            storage_path = upload_invoice_pdf(
-                firm_id, invoice_id_for_storage, file_path
-            )
-            print(f"☁️  Invoice PDF persisted to storage: {storage_path}")
-        except Exception as e:
-            # Don't fail the whole request over this — the user still gets
-            # their PDF/email today, they just won't be able to "resend"
-            # this specific invoice later without regenerating it.
-            print(f"⚠️ Failed to upload invoice PDF to storage: {e}")
-            storage_path = output_filename
-
-        conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-        fetch_email = await conn.fetchrow(
-            "SELECT emial form clients where name = 1$", client_name
-        )
-        if fetch_email is not None:
-            target_email = fetch_email
-
-        elif invoice_dict["client"].get("email"):
-            target_email = invoice_dict["client"]["email"]
-        client_name = invoice_dict["client"]["name"]
-        sender_email = firm_data.get("email_sender")
-
-        server_params = StdioServerParameters(
-            command="python",
-            args=["src/intelligence/tools/email_mcp_service.py"],
-            env=dict(os.environ),
-        )
-
-        try:
-            async with stdio_client(server_params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    result = await session.call_tool(
-                        "send_invoice_on_email",
-                        arguments={
-                            "target_email": target_email,
-                            "pdf_file_path": file_path,
-                            "client_name": client_name,
-                            "sender_email": sender_email,
-                        },
-                    )
-                    result_text = "".join(
-                        block.text for block in result.content if hasattr(block, "text")
-                    )
-                    print(f"📧 MCP tool result: {result_text}")
-
-                    if result_text.startswith("Success"):
-                        email_status_msg = target_email
-                    else:
-                        print(f"⚠️ Email send failed: {result_text}")
-        except Exception as e:
-            print(f"⚠️ MCP Connection Failed: {e}")
-
-        header = {}
-        if email_status_msg:
-            header["X-Email-Status"] = email_status_msg
-
-        print("💾 Upserting EARNING to PostgreSQL ledger...")
-        try:
-            # asyncpg used
-            conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-            services_list = invoice_dict.get("services", [])
-            service_strings = [
-                srv.get("details", "Unnamed Service") for srv in services_list
-            ]
-            detailed_description = "Services: " + ", ".join(service_strings)
-            safe_total = invoice_dict.get("total") or 0.0
-
-            invoice_id = invoice_dict.get("invoice_number", "INV-UNKNOWN")
-
-            # asyncpg used
-            await conn.execute(
-                """
-                INSERT INTO firm_financials 
-                (firm_id, created_by, transaction_type, amount, party_name, reference_file, description, invoice_id, created_at) 
-                VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, NOW())
-                ON CONFLICT (invoice_id) 
-                DO UPDATE SET 
-                    amount = EXCLUDED.amount,
-                    description = EXCLUDED.description,
-                    created_by = EXCLUDED.created_by,
-                    reference_file = EXCLUDED.reference_file,
-                    created_at = CURRENT_TIMESTAMP;
-                """,
-                firm_id,
-                user_id,
-                "EARNING",
-                safe_total,
-                invoice_dict["client"]["name"],
-                storage_path,
-                detailed_description,
-                invoice_id,
-            )
-            print(f"✅ PostgreSQL record {invoice_id} upserted successfully!")
-
-        except Exception as e:
-            print(f"⚠️ Database Error: {e}")
-
-        # asyncpg used
-        await conn.close()
-
-        client_email = invoice_dict["client"].get("email")
-        if client_email:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-            return {
-                "status": "success",
-                "message": f"Invoice {invoice_id} successfully finalized and emailed to {client_email}.",
-            }
-        return FileResponse(
-            path=file_path,
-            filename=output_filename,
-            media_type="application/pdf",
-            background=BackgroundTask(os.remove, file_path),
-        )
-
-    # --- LOG_EXPENSE MODE ---
-    elif action == "log_expense":
-        # asyncpg used
-        conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-        # asyncpg used
-        result = await conn.fetchrow(
-            """
-            UPDATE firm_settings 
-            SET next_expense_number = next_expense_number + 1 
-            WHERE id = $1::uuid 
-            RETURNING next_expense_number - 1, firm_name;
-            """,
-            firm_id,
-        )
-
-        if result:
-            next_val = result[0]
-            firm_name = result[1] or "EXP"
-
-            # Generate the prefix
-            words = firm_name.strip().split()
-            if len(words) >= 2:
-                prefix = (words[0][0] + words[1][0]).upper()
-            elif len(words) == 1:
-                prefix = words[0][:3].upper()
-            else:
-                prefix = "EXP"
-
-            expense_id = f"{prefix}-EXP-{str(next_val).zfill(3)}"
-        else:
-            # Fallback just in case something goes wildly wrong
-            expense_id = f"EXP-UNKNOWN-{str(uuid.uuid4())[:4]}"
-
-        print("💾 Logging EXPENSE to PostgreSQL...")
-
-        # asyncpg used
-        await conn.execute(
-            """
-                INSERT INTO firm_financials(
-                firm_id, created_by, transaction_type, amount, party_name, description, invoice_id, created_at) 
-                VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, NOW())
-                """,
-            firm_id,
-            user_id,
-            "EXPENSE",
-            float(ai_json.get("amount", 0.0)),
-            ai_json.get("vendor_name", "Unknown Vendor"),
-            ai_json.get("description", "Firm Expense"),
-            expense_id,
-        )
-
-        # asyncpg used
-        await conn.close()
-        return {
-            "status": "success",
-            "message": f"Successfully logged an expense of ₹{ai_json['amount']} to {ai_json['vendor_name']}.",
-        }
-
-    # --- REPORT_GENERATION MODE ---
-    elif action == "analyze_financials":
-        print("📊 Generating Financial Report...")
-        try:
-            # asyncpg used
-            conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-            # asyncpg used
-            time_rows = await conn.fetch(
-                """
-                SELECT transaction_type, amount, party_name, created_at 
-                FROM firm_financials 
-                WHERE firm_id = $1::uuid 
-                ORDER BY created_at DESC;
-                """,
-                firm_id,
-            )
-
-            # asyncpg used
-            client_rows = await conn.fetch(
-                """
-                SELECT TO_CHAR(created_at, 'Mon YYYY'), COALESCE(party_name, 'Unknown'), SUM(amount) 
-                FROM firm_financials 
-                WHERE firm_id = $1::uuid AND transaction_type = 'EARNING' 
-                GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 50;
-            """,
-                firm_id,
-            )
-
-            # asyncpg used
-            expense_rows = await conn.fetch(
-                """
-                SELECT TO_CHAR(created_at, 'Mon YYYY'), COALESCE(party_name, 'General/Unknown'), SUM(amount) 
-                FROM firm_financials 
-                WHERE firm_id = $1::uuid AND transaction_type = 'EXPENSE' 
-                GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 50;
-            """,
-                firm_id,
-            )
-
-            # asyncpg used
-            await conn.close()
-
-            data_string = (
-                "--- OVERALL MONTHLY TRENDS ---\n"
-                + " | ".join([f"{r[0]}: {r[2]} ₹{r[1]}" for r in time_rows])
-                + "\n\n"
-                + "--- EARNINGS BY CLIENT (Per Month) ---\n"
-                + " | ".join([f"{r[0]} - {r[1]}: ₹{r[2]}" for r in client_rows])
-                + "\n\n"
-                + "--- EXPENSES BY CATEGORY (Per Month) ---\n"
-                + " | ".join([f"{r[0]} - {r[1]}: ₹{r[2]}" for r in expense_rows])
-            )
-
-            analyst_prompt = (
-                "[SYSTEM NOTE: RAW FINANCIAL DATA]\n"
-                f"<user_request>\n{prompt}\n</user_request>\n\n"
-                "<instruction>\n"
-                "Filter the summaries below based on the user's requested timeframe and build the requested charts.\n"
-                "</instruction>\n\n"
-                f"<financial_data>\n{data_string}\n</financial_data>"
-            )
-
-            print("🧠 Sending raw data back to AI for analysis...")
-            second_llm_response = await anyio.to_thread.run_sync(
-                generate_json_for_invoice_from_prompt, analyst_prompt
-            )
-
-            if second_llm_response.get("status") == "clarification":
-                return JSONResponse(
-                    content={
-                        "status": "error",
-                        "message": "The AI generated the insights but failed to format the dashboard correctly.",
-                    }
-                )
-
-            dashboard_json = second_llm_response.get("data", {})
-            if "executive_summary" not in dashboard_json:
-                dashboard_json["executive_summary"] = (
-                    "Here is your requested financial dashboard."
-                )
-
-            return JSONResponse(content=dashboard_json)
-
-        except Exception as e:
-            print(f"Analyst Loop Error: {e}")
-            raise HTTPException(
-                status_code=500, detail=f"Failed to analyze data: {str(e)}"
-            )
-        # --- UPDATE CLIENT MODE ---
-    elif action == "update_client":
-        client_name = ai_json.get("client_name")
-        new_address = ai_json.get("new_address", {})
-
-        if not client_name:
-            return JSONResponse(
-                content={
-                    "status": "error",
-                    "message": "Client name is missing for the update.",
-                }
-            )
-
-        line1 = new_address.get("line1", "")
-        line2 = new_address.get("line2", "")
-        line3 = new_address.get("line3", "")
-
-        print(f"🔄 Attempting to update client: {client_name}")
-
-        try:
-            conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-            # ILIKE makes the search case-insensitive (e.g., "sanjay" matches "Sanjay")
-            existing_client = await conn.fetchrow(
-                "SELECT id FROM clients WHERE firm_id = $1::uuid AND name ILIKE $2",
-                firm_id,
-                client_name,
-            )
-
-            if existing_client:
-                await conn.execute(
-                    """
-                    UPDATE clients 
-                    SET address_line1 = $1, address_line2 = $2, address_line3 = $3 
-                    WHERE firm_id = $4::uuid AND name ILIKE $5
-                    """,
-                    line1,
-                    line2,
-                    line3,
-                    firm_id,
-                    client_name,
-                )
-                msg = f"Successfully updated the address for {client_name} in your directory."
-            else:
-                msg = f"I couldn't find a client named '{client_name}' in your directory to update."
-
-            await conn.close()
-            return JSONResponse(content={"status": "success", "message": msg})
-
-        except Exception as e:
-            print(f"⚠️ Database Error during client update: {e}")
-            return JSONResponse(
-                content={
-                    "status": "error",
-                    "message": "Database error while updating the client.",
-                }
-            )
-
-    # --- RESEND INVOICE MODE ---
-    elif action == "resend_invoice":
-        invoice_id_to_resend = ai_json.get("invoice_id")
-        target_emails = ai_json.get("target_emails") or []
-
-        if not invoice_id_to_resend or not target_emails:
-            return JSONResponse(
-                content={
-                    "status": "error",
-                    "message": "I need both the invoice ID and at least one recipient email to resend an invoice.",
-                }
-            )
-
-        print(
-            f"🔁 Resend requested for invoice {invoice_id_to_resend} to {target_emails}"
-        )
-
-        try:
-            # asyncpg used
-            conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-            # asyncpg used
-            record = await conn.fetchrow(
-                """
-                SELECT reference_file, party_name
-                FROM firm_financials
-                WHERE firm_id = $1::uuid AND invoice_id = $2 AND transaction_type = 'EARNING'
-                """,
-                firm_id,
-                invoice_id_to_resend,
-            )
-
-            # asyncpg used
-            firm_data_record = await conn.fetchrow(
-                "SELECT * FROM firm_settings WHERE id = $1::uuid", firm_id
-            )
-            firm_data = dict(firm_data_record) if firm_data_record else {}
-
-            # asyncpg used
-            await conn.close()
-
-            if not record:
-                return JSONResponse(
-                    content={
-                        "status": "error",
-                        "message": f"I couldn't find an invoice with ID {invoice_id_to_resend} for this firm.",
-                    }
-                )
-
-            storage_path = record["reference_file"]
-            client_name = record["party_name"] or "Client"
-            sender_email = firm_data.get("email_sender")
-
-            if not storage_path:
-                return JSONResponse(
-                    content={
-                        "status": "error",
-                        "message": f"Invoice {invoice_id_to_resend} exists but has no stored PDF to resend — it may predate this feature.",
-                    }
-                )
-
-            output_dir = "/tmp" if os.getenv("AWS_LAMBDA_FUNCTION_NAME") else "."
-            local_pdf_path = os.path.join(
-                output_dir, f"resend_{invoice_id_to_resend}.pdf"
-            )
-
-            try:
-                download_invoice_pdf(storage_path, local_pdf_path)
-            except Exception as e:
-                print(f"⚠️ Failed to download invoice from storage: {e}")
-                return JSONResponse(
-                    content={
-                        "status": "error",
-                        "message": f"I found the invoice record but couldn't retrieve the stored PDF: {str(e)}",
-                    }
-                )
-
-            server_params = StdioServerParameters(
-                command="python",
-                args=["src/intelligence/tools/email_mcp_service.py"],
-                env=dict(os.environ),
-            )
-
-            sent_to = []
-            failed_to = []
-
-            try:
-                async with stdio_client(server_params) as (read, write):
-                    async with ClientSession(read, write) as session:
-                        await session.initialize()
-                        # One session, one tool call per recipient — avoids
-                        # spinning up a fresh subprocess per email.
-                        for recipient in target_emails:
-                            try:
-                                result = await session.call_tool(
-                                    "send_invoice_on_email",
-                                    arguments={
-                                        "target_email": recipient,
-                                        "pdf_file_path": local_pdf_path,
-                                        "client_name": client_name,
-                                        "sender_email": sender_email,
-                                    },
-                                )
-                                result_text = "".join(
-                                    block.text
-                                    for block in result.content
-                                    if hasattr(block, "text")
-                                )
-                                print(
-                                    f"📧 MCP tool result for {recipient}: {result_text}"
-                                )
-
-                                if result_text.startswith("Success"):
-                                    sent_to.append(recipient)
-                                else:
-                                    print(
-                                        f"⚠️ Email send failed for {recipient}: {result_text}"
-                                    )
-                                    failed_to.append(recipient)
-                            except Exception as e:
-                                print(f"⚠️ Failed to send to {recipient}: {e}")
-                                failed_to.append(recipient)
-            except Exception as e:
-                print(f"⚠️ MCP Connection Failed: {e}")
-                return JSONResponse(
-                    content={
-                        "status": "error",
-                        "message": "Failed to connect to the email service.",
-                    }
-                )
-            finally:
-                if os.path.exists(local_pdf_path):
-                    os.remove(local_pdf_path)
-
-            if sent_to and not failed_to:
-                msg = f"Invoice {invoice_id_to_resend} was successfully resent to {', '.join(sent_to)}."
-            elif sent_to and failed_to:
-                msg = (
-                    f"Invoice {invoice_id_to_resend} was sent to {', '.join(sent_to)}, "
-                    f"but failed for {', '.join(failed_to)}."
-                )
-            else:
-                msg = f"Failed to resend invoice {invoice_id_to_resend} to anyone."
-
-            return JSONResponse(
-                content={"status": "success" if sent_to else "error", "message": msg}
-            )
-
-        except Exception as e:
-            print(f"⚠️ Database Error during resend: {e}")
-            return JSONResponse(
-                content={
-                    "status": "error",
-                    "message": "Database error while looking up the invoice to resend.",
-                }
-            )
+            sequence_number = 1
+
+        formatted_number = str(sequence_number).zfill(3)
+        return {"invoice_id": f"INV-{formatted_number}"}
+    except Exception as error:
+        return {"error": str(error)}
+    finally:
+        if connection is not None:
+            await connection.close()
 
 
 @app.get("/api/firms/{firm_id}/settings")
-async def get_settings(firm_id: str):
+async def get_firm_settings(firm_id: str):
+    """Returns firm profile, banking info, and linked cloud workbook pointers."""
     try:
-        # asyncpg used
-        conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-        # asyncpg used
-        settings = await conn.fetchrow(
-            "SELECT * FROM firm_settings WHERE id = $1::uuid", firm_id
-        )
-
-        # asyncpg used
-        await conn.close()
-
-        if not settings:
-            return {}
-        # asyncpg used
-        return dict(settings)
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return await fetch_firm_settings_row(firm_id)
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
 
 
 @app.post("/api/firms/{firm_id}/settings")
-async def update_settings(firm_id: str, settings: FirmSettings):
+async def update_firm_settings(firm_id: str, settings: FirmSettingsModel):
+    """Saves firm branding, banking info, and optional cloud-ledger pointers."""
+    connection = None
     try:
-        # asyncpg used
-        conn = await asyncpg.connect(DB_URL, statement_cache_size=0)
-
-        # asyncpg used
-        await conn.execute(
+        connection = await open_supabase_connection()
+        await connection.execute(
             """
-            INSERT INTO firm_settings 
-            (id, firm_name, address_line1, address_line2, email_sender, bank_name, account_number, ifsc_code, logo_url, pan_number, contact_number, contact_email, bank_branch, updated_at) 
-            VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
-            ON CONFLICT (id) DO UPDATE SET 
+            INSERT INTO public.firm_settings (
+                id, firm_name, address_line1, address_line2, email_sender,
+                bank_name, account_number, ifsc_code, logo_url, pan_number,
+                contact_number, contact_email, bank_branch,
+                storage_provider, workbook_id, invoices_folder_id, updated_at
+            )
+            VALUES (
+                $1::uuid, $2, $3, $4, $5,
+                $6, $7, $8, $9, $10,
+                $11, $12, $13,
+                $14, $15, $16, NOW()
+            )
+            ON CONFLICT (id) DO UPDATE SET
                 firm_name = EXCLUDED.firm_name,
                 address_line1 = EXCLUDED.address_line1,
                 address_line2 = EXCLUDED.address_line2,
@@ -964,8 +689,11 @@ async def update_settings(firm_id: str, settings: FirmSettings):
                 contact_number = EXCLUDED.contact_number,
                 contact_email = EXCLUDED.contact_email,
                 bank_branch = EXCLUDED.bank_branch,
+                storage_provider = COALESCE(EXCLUDED.storage_provider, public.firm_settings.storage_provider),
+                workbook_id = COALESCE(EXCLUDED.workbook_id, public.firm_settings.workbook_id),
+                invoices_folder_id = COALESCE(EXCLUDED.invoices_folder_id, public.firm_settings.invoices_folder_id),
                 updated_at = NOW();
-        """,
+            """,
             firm_id,
             settings.firm_name,
             settings.address_line1,
@@ -979,14 +707,735 @@ async def update_settings(firm_id: str, settings: FirmSettings):
             settings.contact_number,
             settings.contact_email,
             settings.bank_branch,
+            settings.storage_provider,
+            settings.workbook_id,
+            settings.invoices_folder_id,
         )
-
-        # asyncpg used
-        await conn.close()
-
         return {
             "status": "success",
             "message": f"Settings for firm {firm_id} updated successfully.",
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
+    finally:
+        if connection is not None:
+            await connection.close()
+
+
+# ---------------------------------------------------------------------------
+# Cloud Spreadsheet Initialization & Client Save Confirmation Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/firms/{firm_id}/storage/init")
+async def initialize_firm_cloud_ledger(
+    firm_id: str,
+    payload: InitializeStorageRequestModel,
+    x_storage_token: Optional[str] = Header(default=None, alias="X-Storage-Token"),
+):
+    """
+    Creates a new Google Sheet (with `Clients` and `Transactions` tabs) in the
+    firm's Google Drive—or validates/initializes an existing `workbook_id`—and
+    saves the non-secret `storage_provider` and `workbook_id` in `firm_settings`.
+    """
+    try:
+        firm_settings = await fetch_firm_settings_row(firm_id)
+        resolved_firm_name = (
+            (payload.firm_name or "").strip()
+            or (firm_settings.get("firm_name") or "").strip()
+            or "Law Firm"
+        )
+        context = StorageConnectionContext(
+            provider="google",
+            access_token=(x_storage_token or "").strip(),
+            workbook_id=(payload.existing_workbook_id or "").strip() or None,
+            invoices_folder_id=(payload.existing_invoices_folder_id or "").strip()
+            or firm_settings.get("invoices_folder_id"),
+        )
+        storage_provider = create_firm_storage_provider(context)
+        workbook_info = await storage_provider.initialize_firm_workbook(resolved_firm_name)
+
+        # Persist only non-secret workbook & Drive folder pointers on the firm's settings row
+        connection = await open_supabase_connection()
+        try:
+            await connection.execute(
+                """
+                INSERT INTO public.firm_settings (
+                    id, firm_name, storage_provider, workbook_id, invoices_folder_id, updated_at
+                )
+                VALUES ($1::uuid, $2, $3, $4, $5, NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    storage_provider = EXCLUDED.storage_provider,
+                    workbook_id = EXCLUDED.workbook_id,
+                    invoices_folder_id = COALESCE(EXCLUDED.invoices_folder_id, public.firm_settings.invoices_folder_id),
+                    updated_at = NOW();
+                """,
+                firm_id,
+                resolved_firm_name,
+                "google",
+                workbook_info.workbook_id,
+                workbook_info.invoices_folder_id,
+            )
+        finally:
+            await connection.close()
+
+        return {
+            "status": "success",
+            "storage_provider": "google",
+            "workbook_id": workbook_info.workbook_id,
+            "workbook_url": workbook_info.workbook_url,
+            "workbook_title": workbook_info.workbook_title,
+            "invoices_folder_id": workbook_info.invoices_folder_id,
+            "invoices_folder_url": workbook_info.invoices_folder_url,
+        }
+    except CloudStorageError as storage_err:
+        return translate_storage_error_to_json_response(storage_err)
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
+
+
+@app.post("/api/firms/{firm_id}/clients/save")
+async def confirm_and_save_inferred_client(
+    firm_id: str,
+    client_payload: ConfirmClientSaveRequestModel,
+    x_storage_token: Optional[str] = Header(default=None, alias="X-Storage-Token"),
+    x_storage_provider: Optional[str] = Header(default=None, alias="X-Storage-Provider"),
+):
+    """
+    Persists client details inferred during invoice drafting into the firm's
+    `Clients` spreadsheet tab ONLY after the lawyer explicitly confirms saving.
+    """
+    try:
+        firm_settings = await fetch_firm_settings_row(firm_id)
+        storage_provider = resolve_storage_provider_for_request(
+            firm_settings, x_storage_token, x_storage_provider
+        )
+
+        if client_payload.overwrite_existing:
+            was_updated = await storage_provider.update_existing_client(
+                client_name=client_payload.name,
+                address_line1=client_payload.address_line1,
+                address_line2=client_payload.address_line2 or "",
+                address_line3=client_payload.address_line3 or "",
+                new_email=client_payload.email,
+            )
+            if was_updated:
+                return {
+                    "status": "success",
+                    "message": "Updated client details in your Google Sheet.",
+                }
+
+        new_client = ClientRecord(
+            name=client_payload.name,
+            address_line1=client_payload.address_line1,
+            address_line2=client_payload.address_line2 or "",
+            address_line3=client_payload.address_line3 or "",
+            email=client_payload.email,
+        )
+        await storage_provider.upsert_client_record(new_client)
+        return {
+            "status": "success",
+            "message": "Saved client profile to your Google Sheet.",
+        }
+    except CloudStorageError as storage_err:
+        return translate_storage_error_to_json_response(storage_err)
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
+
+
+# ---------------------------------------------------------------------------
+# Main Conversational Agent Endpoint (Zero-DB for Clients & Financials)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/firms/{firm_id}/prompt-to-invoice", response_model=None)
+async def prompt_to_invoice_generator(
+    firm_id: str,
+    request_body: PromptRequestModel,
+    x_storage_token: Optional[str] = Header(default=None, alias="X-Storage-Token"),
+    x_storage_provider: Optional[str] = Header(default=None, alias="X-Storage-Provider"),
+):
+    prompt_text = str(request_body.prompt)
+    user_id = request_body.user_id
+
+    # 1. Load firm settings from Supabase & instantiate per-request Google Sheets provider
+    try:
+        firm_data = await fetch_firm_settings_row(firm_id)
+        if not firm_data:
+            firm_data = {"firm_name": "Unknown Firm"}
+        storage_provider = resolve_storage_provider_for_request(
+            firm_data, x_storage_token, x_storage_provider
+        )
+        # Ensure workbook is configured before running ledger workflows
+        storage_provider.require_workbook_id()
+    except CloudStorageError as storage_err:
+        return translate_storage_error_to_json_response(storage_err)
+
+    # 2. Fetch candidate clients from the firm's Google Sheet for address auto-fill & disambiguation
+    matched_clients: List[ClientRecord] = []
+    client_directory_context = ""
+    try:
+        matched_clients = await storage_provider.search_clients_for_prompt(prompt_text)
+        client_directory_context = build_client_directory_prompt_context(
+            prompt_text, matched_clients
+        )
+    except CloudStorageError as storage_err:
+        return translate_storage_error_to_json_response(storage_err)
+    except Exception as error:
+        print(f"⚠️ Could not load client directory from spreadsheet: {type(error).__name__}")
+
+    email_extraction_rule = (
+        "\n\n<email_extraction_rule>\n"
+        "If the user provides an email address anywhere in their request, you MUST "
+        "extract it and place it in the 'client.email' field of your JSON response. "
+        "Do not leave it null if an email is present.\n"
+        "</email_extraction_rule>"
+    )
+    financial_calculation_rule = (
+        "\n\n<financial_calculation_rule>\n"
+        "By default, set 'gst' to 0.0 and ensure 'total' equals 'subtotal'. ONLY "
+        "calculate and add GST if the user explicitly asks for it (e.g., 'with GST' or 'add 18% tax').\n"
+        "</financial_calculation_rule>"
+    )
+    enriched_prompt = (
+        prompt_text
+        + client_directory_context
+        + email_extraction_rule
+        + financial_calculation_rule
+    )
+
+    # 3. Pass 1 LLM Inference
+    try:
+        llm_response = await anyio.to_thread.run_sync(
+            generate_json_for_invoice_from_prompt, enriched_prompt
+        )
+    except Exception as error:
+        print(f"⚠️ LLM execution failed: {type(error).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to generate AI response.")
+
+    if llm_response.get("status") == "clarification":
+        return JSONResponse(
+            content={"status": "clarification", "message": llm_response["message"]}
+        )
+
+    if llm_response.get("status") == "error":
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "error",
+                "message": llm_response.get("message", "AI service returned an error."),
+            },
+        )
+
+    ai_json: Dict[str, Any] = llm_response.get("data", {})
+    if ai_json.get("status") == "clarification":
+        return JSONResponse(
+            content={"status": "clarification", "message": ai_json["message"]}
+        )
+
+    action = ai_json.get("action", "draft_invoice")
+
+    # =========================================================================
+    # BRANCH A: DRAFT INVOICE
+    # =========================================================================
+    if action == "draft_invoice":
+        client_data = ai_json.get("client", {})
+        address_obj = client_data.get("address", {})
+
+        if not address_obj.get("line1"):
+            return JSONResponse(
+                content={
+                    "status": "clarification",
+                    "message": (
+                        "I don't have an address on file for this client. "
+                        "Could you please provide their full address?"
+                    ),
+                }
+            )
+
+        client_name = (client_data.get("name") or "").strip()
+        prompt_client_email = (client_data.get("email") or "").strip() or None
+        line1 = (address_obj.get("line1") or "").strip()
+        line2 = (address_obj.get("line2") or "").strip()
+        line3 = (address_obj.get("line3") or "").strip()
+
+        # Check if these client details were newly inferred from the conversation
+        # so the lawyer can confirm saving them once the PDF is generated.
+        pending_client_save = determine_pending_client_save_payload(
+            existing_clients=matched_clients,
+            drafted_name=client_name,
+            line1=line1,
+            line2=line2,
+            line3=line3,
+            drafted_email=prompt_client_email,
+        )
+
+        try:
+            validated_invoice = InvoicePayloadModel(**ai_json)
+        except Exception:
+            raise HTTPException(status_code=500, detail="Invalid invoice structure generated.")
+
+        invoice_dict = validated_invoice.model_dump()
+
+        # Assign official sequential invoice number from Supabase `firm_settings` if needed
+        invoice_id = (invoice_dict.get("invoice_number") or "").strip()
+        if (
+            not invoice_id
+            or invoice_id == "."
+            or len(invoice_id) <= 2
+            or invoice_id in ("PENDING-ID", "Provided by System (if available)")
+        ):
+            safe_id_data = await get_next_invoice_id(firm_id)
+            if "error" in safe_id_data:
+                invoice_id = f"SYS-INV-{str(uuid.uuid4())[:4].upper()}"
+            else:
+                invoice_id = safe_id_data["invoice_id"]
+            invoice_dict["invoice_number"] = invoice_id
+
+        full_firm_slug = sanitize_filename_segment(
+            firm_data.get("firm_name") or "Firm", fallback="Firm"
+        )
+        safe_client_slug = sanitize_filename_segment(client_name, fallback="Client")
+        output_filename = f"{full_firm_slug}_{safe_client_slug}_{invoice_id}.pdf"
+
+        for addr_key in ("line1", "line2", "line3"):
+            if invoice_dict["client"]["address"].get(addr_key) is None:
+                invoice_dict["client"]["address"][addr_key] = ""
+
+        # Render PDF via headless Chromium (Playwright)
+        try:
+            async with PDF_RENDER_SEMAPHORE:
+                await anyio.to_thread.run_sync(
+                    generate_invoice_pdf,
+                    invoice_dict,
+                    firm_data,
+                    request_body.user_name or "User",
+                    output_filename,
+                )
+        except Exception as error:
+            print(f"⚠️ PDF generation error: {type(error).__name__}")
+            raise HTTPException(status_code=500, detail="PDF could not be generated.")
+
+        output_dir = "/tmp" if os.getenv("AWS_LAMBDA_FUNCTION_NAME") else repo_root_dir
+        pdf_file_path = os.path.join(output_dir, output_filename)
+        if not os.path.exists(pdf_file_path):
+            raise HTTPException(status_code=500, detail="PDF file was not created.")
+
+        # Upload generated PDF directly into the firm's own Google Drive `Invoices`
+        # folder and link its clickable Drive URL inside the `Transactions` sheet.
+        drive_invoice_url: Optional[str] = None
+        try:
+            drive_upload_result = await save_invoice_pdf_to_firm_drive(
+                storage_provider=storage_provider,
+                local_file_path=pdf_file_path,
+                pdf_filename=output_filename,
+                firm_name=firm_data.get("firm_name") or "Law Firm",
+                user_name=request_body.user_name or "User",
+                client_name=client_name or "Client",
+            )
+            drive_invoice_url = drive_upload_result.web_view_link
+            storage_reference_path = drive_upload_result.web_view_link
+
+            # If an Invoices folder was lazily created for the first time, persist its non-secret ID
+            resolved_folder_id = storage_provider.connection_context.invoices_folder_id
+            if resolved_folder_id and not firm_data.get("invoices_folder_id"):
+                conn = await open_supabase_connection()
+                try:
+                    await conn.execute(
+                        "UPDATE public.firm_settings SET invoices_folder_id = $1 WHERE id = $2::uuid",
+                        resolved_folder_id,
+                        firm_id,
+                    )
+                finally:
+                    await conn.close()
+        except Exception as error:
+            print(f"⚠️ Google Drive PDF upload skipped: {type(error).__name__}")
+            storage_reference_path = output_filename
+
+        # Resolve target recipient email (from prompt first, falling back to firm's `Clients` sheet)
+        target_email: Optional[str] = prompt_client_email
+        if not target_email and client_name:
+            try:
+                target_email = await storage_provider.get_client_email_by_name(client_name)
+            except Exception:
+                target_email = None
+
+        email_delivered_to: Optional[str] = None
+        sender_email = (firm_data.get("email_sender") or "").strip()
+        if target_email and sender_email:
+            mcp_server_params = StdioServerParameters(
+                command=sys.executable,
+                args=[os.path.join(repo_root_dir, "src/intelligence/tools/email_mcp_service.py")],
+                env=dict(os.environ),
+            )
+            try:
+                async with stdio_client(mcp_server_params) as (read_stream, write_stream):
+                    async with ClientSession(read_stream, write_stream) as mcp_session:
+                        await mcp_session.initialize()
+                        mcp_result = await mcp_session.call_tool(
+                            "send_invoice_on_email",
+                            arguments={
+                                "target_email": target_email,
+                                "pdf_file_path": pdf_file_path,
+                                "client_name": client_name,
+                                "sender_email": sender_email,
+                            },
+                        )
+                        mcp_text = "".join(
+                            block.text for block in mcp_result.content if hasattr(block, "text")
+                        )
+                        if mcp_text.startswith("Success"):
+                            email_delivered_to = target_email
+            except Exception as error:
+                print(f"⚠️ Email MCP delivery failed: {type(error).__name__}")
+
+        # Record the EARNING row in the firm's Google Sheet (`Transactions` tab)
+        service_descriptions = [
+            srv.get("details", "Legal Service") for srv in invoice_dict.get("services", [])
+        ]
+        detailed_description = "Services: " + ", ".join(service_descriptions)
+        safe_total_amount = float(invoice_dict.get("total") or 0.0)
+
+        try:
+            earning_tx = TransactionRecord(
+                invoice_id=invoice_id,
+                transaction_type="EARNING",
+                amount=safe_total_amount,
+                party_name=client_name,
+                description=detailed_description,
+                reference_file=storage_reference_path,
+                created_by=user_id,
+            )
+            await storage_provider.upsert_financial_transaction(earning_tx)
+        except CloudStorageError as storage_err:
+            if os.path.exists(pdf_file_path):
+                os.remove(pdf_file_path)
+            return translate_storage_error_to_json_response(storage_err)
+
+        response_headers: Dict[str, str] = {}
+        if email_delivered_to:
+            response_headers["X-Email-Status"] = email_delivered_to
+        if drive_invoice_url:
+            response_headers["X-Drive-Invoice-Url"] = drive_invoice_url
+        if pending_client_save is not None:
+            encoded_client_prompt = base64.b64encode(
+                json.dumps(pending_client_save).encode("utf-8")
+            ).decode("ascii")
+            response_headers["X-Pending-Client-Save"] = encoded_client_prompt
+
+        # Always stream the PDF back so the lawyer gets their local download AND
+        # sees email delivery + client-save confirmation banners in chat.
+        return FileResponse(
+            path=pdf_file_path,
+            filename=output_filename,
+            media_type="application/pdf",
+            headers=response_headers,
+            background=BackgroundTask(os.remove, pdf_file_path),
+        )
+
+    # =========================================================================
+    # BRANCH B: LOG EXPENSE
+    # =========================================================================
+    if action == "log_expense":
+        connection = await open_supabase_connection()
+        try:
+            counter_row = await connection.fetchrow(
+                """
+                UPDATE public.firm_settings
+                SET next_expense_number = COALESCE(next_expense_number, 1) + 1
+                WHERE id = $1::uuid
+                RETURNING next_expense_number - 1, firm_name;
+                """,
+                firm_id,
+            )
+        finally:
+            await connection.close()
+
+        if counter_row:
+            exp_seq = counter_row[0] or 1
+            expense_id = f"EXP-{str(exp_seq).zfill(3)}"
+        else:
+            expense_id = f"EXP-{str(uuid.uuid4())[:6].upper()}"
+
+        expense_amount = float(ai_json.get("amount", 0.0))
+        vendor_name = (ai_json.get("vendor_name") or "Unknown Vendor").strip()
+        expense_description = (ai_json.get("description") or "Firm Expense").strip()
+
+        try:
+            expense_tx = TransactionRecord(
+                invoice_id=expense_id,
+                transaction_type="EXPENSE",
+                amount=expense_amount,
+                party_name=vendor_name,
+                description=expense_description,
+                created_by=user_id,
+            )
+            await storage_provider.upsert_financial_transaction(expense_tx)
+        except CloudStorageError as storage_err:
+            return translate_storage_error_to_json_response(storage_err)
+
+        return {
+            "status": "success",
+            "message": (
+                f"Successfully logged expense {expense_id} of ₹{expense_amount:g} "
+                f"to {vendor_name} in your Google Sheet."
+            ),
+        }
+
+    # =========================================================================
+    # BRANCH C: ANALYZE FINANCIALS (DASHBOARD)
+    # =========================================================================
+    if action == "analyze_financials":
+        try:
+            all_transactions = await storage_provider.list_all_transactions()
+            aggregated_summary_text = build_financial_analysis_summary(all_transactions)
+
+            analyst_prompt = (
+                "[SYSTEM NOTE: RAW FINANCIAL DATA]\n"
+                f"<user_request>\n{prompt_text}\n</user_request>\n\n"
+                "<instruction>\n"
+                "Filter the summaries below based on the user's requested timeframe "
+                "and build the requested charts.\n"
+                "</instruction>\n\n"
+                f"<financial_data>\n{aggregated_summary_text}\n</financial_data>"
+            )
+
+            second_llm_response = await anyio.to_thread.run_sync(
+                generate_json_for_invoice_from_prompt, analyst_prompt
+            )
+
+            if second_llm_response.get("status") != "success":
+                return JSONResponse(
+                    content={
+                        "status": "error",
+                        "message": (
+                            "The AI analyzed your sheet data but failed to format "
+                            "the visual dashboard. Please try rephrasing your timeframe."
+                        ),
+                    }
+                )
+
+            dashboard_json = second_llm_response.get("data", {})
+            if "executive_summary" not in dashboard_json:
+                dashboard_json["executive_summary"] = (
+                    "Here is your financial analysis from your firm's Google Sheet."
+                )
+            return JSONResponse(content=dashboard_json)
+
+        except CloudStorageError as storage_err:
+            return translate_storage_error_to_json_response(storage_err)
+        except Exception as error:
+            print(f"⚠️ Financial analysis failed: {type(error).__name__}")
+            raise HTTPException(status_code=500, detail="Failed to analyze ledger data.")
+
+    # =========================================================================
+    # BRANCH D: UPDATE CLIENT (WITH USER CONFIRMATION BEFORE OVERWRITING SHEET)
+    # =========================================================================
+    if action == "update_client":
+        client_name = (ai_json.get("client_name") or "").strip()
+        new_address = ai_json.get("new_address", {}) or {}
+        new_email = (ai_json.get("new_email") or "").strip() or None
+
+        if not client_name:
+            return JSONResponse(
+                content={
+                    "status": "error",
+                    "message": "Client name is missing for the update.",
+                }
+            )
+
+        line1 = (new_address.get("line1") or "").strip()
+        line2 = (new_address.get("line2") or "").strip()
+        line3 = (new_address.get("line3") or "").strip()
+
+        # Require explicit confirmation of the exact current preview before overwriting
+        if not user_confirmed_client_update_in_chat(
+            prompt_text, client_name, line1, line2, line3, new_email
+        ):
+            preview_message = build_client_update_preview_message(
+                client_name, line1, line2, line3, new_email
+            )
+            return JSONResponse(
+                content={
+                    "status": "clarification",
+                    "message": preview_message,
+                }
+            )
+
+        try:
+            was_updated = await storage_provider.update_existing_client(
+                client_name=client_name,
+                address_line1=line1,
+                address_line2=line2,
+                address_line3=line3,
+                new_email=new_email,
+            )
+            if was_updated:
+                msg = f"Successfully updated {client_name} in your Google Sheet."
+            else:
+                msg = (
+                    f"I couldn't find an existing client named '{client_name}' "
+                    "in your Clients sheet to update."
+                )
+            return JSONResponse(content={"status": "success", "message": msg})
+        except CloudStorageError as storage_err:
+            return translate_storage_error_to_json_response(storage_err)
+
+    # =========================================================================
+    # BRANCH E: RESEND INVOICE
+    # =========================================================================
+    if action == "resend_invoice":
+        invoice_id_to_resend = (ai_json.get("invoice_id") or "").strip()
+        target_emails: List[str] = ai_json.get("target_emails") or []
+
+        if not invoice_id_to_resend or not target_emails:
+            return JSONResponse(
+                content={
+                    "status": "error",
+                    "message": (
+                        "I need both the invoice ID and at least one recipient "
+                        "email address to resend an invoice."
+                    ),
+                }
+            )
+
+        try:
+            matched_tx = await storage_provider.get_transaction_by_invoice_id(
+                invoice_id=invoice_id_to_resend,
+                expected_type="EARNING",
+            )
+        except CloudStorageError as storage_err:
+            return translate_storage_error_to_json_response(storage_err)
+
+        if matched_tx is None:
+            return JSONResponse(
+                content={
+                    "status": "error",
+                    "message": (
+                        f"I couldn't find invoice {invoice_id_to_resend} in your "
+                        "Transactions sheet."
+                    ),
+                }
+            )
+
+        storage_reference = (matched_tx.reference_file or "").strip()
+        client_name = matched_tx.party_name or "Client"
+        sender_email = (firm_data.get("email_sender") or "").strip()
+
+        # If `reference_file` in the sheet is empty or not yet a Google Drive link/ID,
+        # search the firm's Google Drive for an already-stored PDF matching `invoice_id`
+        # and automatically backfill its clickable Drive link into the `Transactions` row.
+        if not extract_google_drive_file_id(storage_reference):
+            try:
+                discovered_pdf = await find_existing_drive_invoice_pdf(
+                    storage_provider=storage_provider,
+                    invoice_id=invoice_id_to_resend,
+                )
+                if discovered_pdf is not None:
+                    storage_reference = discovered_pdf.web_view_link
+                    matched_tx.reference_file = discovered_pdf.web_view_link
+                    await storage_provider.upsert_financial_transaction(matched_tx)
+            except CloudStorageError as storage_err:
+                return translate_storage_error_to_json_response(storage_err)
+
+        if not storage_reference:
+            return JSONResponse(
+                content={
+                    "status": "error",
+                    "message": (
+                        f"Invoice {invoice_id_to_resend} is recorded in your sheet, "
+                        "but no linked or matching PDF was found in your Google Drive."
+                    ),
+                }
+            )
+
+        output_dir = "/tmp" if os.getenv("AWS_LAMBDA_FUNCTION_NAME") else repo_root_dir
+        local_pdf_path = os.path.join(output_dir, f"resend_{invoice_id_to_resend}.pdf")
+
+        try:
+            await download_invoice_pdf_from_firm_drive(
+                storage_provider=storage_provider,
+                file_reference_or_url=storage_reference,
+                destination_local_path=local_pdf_path,
+                invoice_id_fallback=invoice_id_to_resend,
+            )
+        except CloudStorageError as storage_err:
+            return translate_storage_error_to_json_response(storage_err)
+        except Exception as error:
+            return JSONResponse(
+                content={
+                    "status": "error",
+                    "message": (
+                        f"Found invoice {invoice_id_to_resend} in your sheet, "
+                        f"but could not download the PDF from Google Drive ({type(error).__name__})."
+                    ),
+                }
+            )
+
+        mcp_server_params = StdioServerParameters(
+            command=sys.executable,
+            args=[os.path.join(repo_root_dir, "src/intelligence/tools/email_mcp_service.py")],
+            env=dict(os.environ),
+        )
+        sent_to: List[str] = []
+        failed_to: List[str] = []
+
+        try:
+            async with stdio_client(mcp_server_params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as mcp_session:
+                    await mcp_session.initialize()
+                    for recipient in target_emails:
+                        try:
+                            mcp_res = await mcp_session.call_tool(
+                                "send_invoice_on_email",
+                                arguments={
+                                    "target_email": recipient,
+                                    "pdf_file_path": local_pdf_path,
+                                    "client_name": client_name,
+                                    "sender_email": sender_email,
+                                },
+                            )
+                            res_text = "".join(
+                                block.text for block in mcp_res.content if hasattr(block, "text")
+                            )
+                            if res_text.startswith("Success"):
+                                sent_to.append(recipient)
+                            else:
+                                failed_to.append(recipient)
+                        except Exception:
+                            failed_to.append(recipient)
+        except Exception:
+            return JSONResponse(
+                content={
+                    "status": "error",
+                    "message": "Failed to connect to the email service.",
+                }
+            )
+        finally:
+            if os.path.exists(local_pdf_path):
+                os.remove(local_pdf_path)
+
+        if sent_to and not failed_to:
+            summary_msg = (
+                f"Invoice {invoice_id_to_resend} was successfully resent to "
+                f"{', '.join(sent_to)}."
+            )
+        elif sent_to and failed_to:
+            summary_msg = (
+                f"Invoice {invoice_id_to_resend} was sent to {', '.join(sent_to)}, "
+                f"but failed for {', '.join(failed_to)}."
+            )
+        else:
+            summary_msg = f"Failed to resend invoice {invoice_id_to_resend}."
+
+        return JSONResponse(
+            content={
+                "status": "success" if sent_to else "error",
+                "message": summary_msg,
+            }
+        )
+
+    return JSONResponse(
+        status_code=400,
+        content={"status": "error", "message": f"Unsupported action '{action}'."},
+    )

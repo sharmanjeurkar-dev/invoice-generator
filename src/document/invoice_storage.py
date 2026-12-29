@@ -1,61 +1,72 @@
-import os
+"""
+Firm-Owned Cloud Drive Invoice PDF Storage Service.
 
-from supabase import Client, create_client
+Security & Privacy Guarantee:
+    Replaces the legacy Supabase Storage `"Invoices"` bucket completely.
+    Generated invoice PDFs are uploaded directly into the law firm's own Google
+    Drive (`<Firm Name> - Invoices` folder) using the lawyer's short-lived
+    per-request OAuth token—never stored in Supabase Storage or developer S3.
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    Returns clickable `https://drive.google.com/file/d/<FILE_ID>/view` links
+    that are written directly into the `reference_file` column of the firm's
+    `Transactions` Google Sheet, and also resolves pre-existing PDFs already
+    stored in the firm's Google Drive.
+"""
 
-BUCKET_NAME = "Invoices"
+from typing import Optional
 
-_client: Client | None = None
-
-
-def get_storage_client() -> Client:
-    global _client
-    if _client is None:
-        if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-            raise RuntimeError(
-                "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set to use invoice storage."
-            )
-        _client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
-    return _client
+from src.storage.providers.base import BaseFirmStorageProvider
+from src.storage.providers.models import DrivePdfFileResult
 
 
-def storage_path_for(firm_id: str, invoice_id: str) -> str:
-    """Canonical path used for every invoice PDF in the bucket."""
-    return f"{firm_id}/{invoice_id}.pdf"
-
-
-def upload_invoice_pdf(firm_id: str, invoice_id: str, local_file_path: str) -> str:
+async def save_invoice_pdf_to_firm_drive(
+    storage_provider: BaseFirmStorageProvider,
+    local_file_path: str,
+    pdf_filename: str,
+    firm_name: str = "Law Firm",
+    user_name: str = "User",
+    client_name: str = "Client",
+) -> DrivePdfFileResult:
     """
-    Uploads a locally-generated PDF (e.g. from /tmp) to Supabase Storage.
-    Returns the storage path (not a public URL — bucket should be private
-    since these are financial documents; we download via the service key
-    when resending rather than exposing a public link).
+    Uploads a locally rendered invoice PDF into the firm's nested Google Drive
+    folder hierarchy (`<Firm Name> - Invoices / <User Name> / <Client Name> /`)
+    reusing existing folders at each level, and returns its clickable `web_view_link`.
     """
-    client = get_storage_client()
-    path = storage_path_for(firm_id, invoice_id)
-
-    with open(local_file_path, "rb") as f:
-        file_bytes = f.read()
-
-    client.storage.from_(BUCKET_NAME).upload(
-        path=path,
-        file=file_bytes,
-        file_options={"content-type": "application/pdf", "upsert": "true"},
+    return await storage_provider.upload_invoice_pdf_to_drive(
+        local_pdf_path=local_file_path,
+        pdf_filename=pdf_filename,
+        firm_name=firm_name,
+        user_name=user_name,
+        client_name=client_name,
     )
-    return path
 
 
-def download_invoice_pdf(storage_path: str, destination_local_path: str) -> str:
+async def find_existing_drive_invoice_pdf(
+    storage_provider: BaseFirmStorageProvider,
+    invoice_id: str,
+) -> Optional[DrivePdfFileResult]:
     """
-    Downloads a previously-stored invoice PDF from Supabase Storage to a
-    local path (use /tmp in Lambda). Returns the local path written.
+    Checks if an invoice PDF matching `invoice_id` already exists in the firm's
+    Google Drive so it can be linked directly into `Transactions.reference_file`.
     """
-    client = get_storage_client()
-    file_bytes = client.storage.from_(BUCKET_NAME).download(storage_path)
+    return await storage_provider.find_existing_invoice_pdf_in_drive(
+        invoice_id=invoice_id
+    )
 
-    with open(destination_local_path, "wb") as f:
-        f.write(file_bytes)
 
-    return destination_local_path
+async def download_invoice_pdf_from_firm_drive(
+    storage_provider: BaseFirmStorageProvider,
+    file_reference_or_url: str,
+    destination_local_path: str,
+    invoice_id_fallback: Optional[str] = None,
+) -> str:
+    """
+    Downloads an invoice PDF from the firm's Google Drive (by clickable Drive
+    link, raw file ID, or automatic Drive search by `invoice_id_fallback`) into
+    `destination_local_path` (e.g. `/tmp` on AWS Lambda) for emailing.
+    """
+    return await storage_provider.download_invoice_pdf_from_drive(
+        file_reference_or_url=file_reference_or_url,
+        destination_local_path=destination_local_path,
+        invoice_id_fallback=invoice_id_fallback,
+    )

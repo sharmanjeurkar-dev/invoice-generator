@@ -11,6 +11,7 @@ from typing import List, Optional
 
 from src.storage.providers.models import (
     ClientRecord,
+    DrivePdfFileResult,
     StorageConnectionContext,
     TransactionRecord,
     TransactionType,
@@ -150,3 +151,50 @@ class BaseFirmStorageProvider(ABC):
     @abstractmethod
     async def list_all_transactions(self) -> List[TransactionRecord]:
         """Fetches all ledger rows from the `Transactions` worksheet tab."""
+
+    @abstractmethod
+    async def ensure_invoices_folder_exists(self, firm_name: str) -> str:
+        """
+        Ensures a dedicated `<Firm Name> - Invoices` folder exists in the firm's
+        cloud drive and returns its `folder_id`.
+        """
+
+    @abstractmethod
+    async def find_existing_invoice_pdf_in_drive(
+        self, invoice_id: str
+    ) -> Optional[DrivePdfFileResult]:
+        """
+        Searches the firm's cloud drive for an already-stored non-trashed PDF
+        whose filename contains `invoice_id`, so pre-existing Drive PDFs can be
+        linked into the spreadsheet without re-uploading duplicates.
+        """
+
+    @abstractmethod
+    async def upload_invoice_pdf_to_drive(
+        self,
+        local_pdf_path: str,
+        pdf_filename: str,
+        firm_name: str = "Law Firm",
+        user_name: str = "User",
+        client_name: str = "Client",
+    ) -> DrivePdfFileResult:
+        """
+        Uploads a generated invoice PDF into the nested Drive folder hierarchy:
+            `<Firm Name> - Invoices / <User Name> / <Client Name> / <pdf_filename>`
+        Reuses any existing folder at each level (and updates the PDF in place if
+        a matching filename already exists in that client folder), returning its
+        clickable `web_view_link`.
+        """
+
+    @abstractmethod
+    async def download_invoice_pdf_from_drive(
+        self,
+        file_reference_or_url: str,
+        destination_local_path: str,
+        invoice_id_fallback: Optional[str] = None,
+    ) -> str:
+        """
+        Downloads a stored invoice PDF from the firm's cloud drive (accepting
+        either a clickable Drive URL or raw Drive file ID, or searching by
+        `invoice_id_fallback` if needed) to `destination_local_path`.
+        """
