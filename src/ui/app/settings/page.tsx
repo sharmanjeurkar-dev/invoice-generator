@@ -64,6 +64,7 @@ interface FieldProps {
   placeholder: string;
   type?: string;
   helperText?: string;
+  autoComplete?: string;
 }
 
 function Field({
@@ -74,6 +75,7 @@ function Field({
   placeholder,
   type = "text",
   helperText,
+  autoComplete,
 }: FieldProps) {
   return (
     <div className="flex flex-col gap-1.5">
@@ -87,6 +89,7 @@ function Field({
         value={value ?? ""}
         onChange={onChange}
         placeholder={placeholder}
+        autoComplete={autoComplete}
         className="w-full min-h-[44px] rounded-lg border border-[#d1d5db] bg-white px-3.5 py-2.5 text-[14px] text-[#1a1a1a] placeholder:text-[#6b7280] focus:outline-none focus:ring-2 focus:ring-[#1f3864]/25 focus:border-[#1f3864] transition-shadow duration-150"
       />
       {helperText && (
@@ -376,7 +379,7 @@ export default function SettingsPage() {
     return () => {
       cancelled = true;
     };
-  }, [firmId, isFirmLoading, setCloudLedgerConfig, runWorkspaceInitialization]);
+  }, [firmId, userId, isFirmLoading, setCloudLedgerConfig, runWorkspaceInitialization]);
 
   const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const { name, value } = e.target;
@@ -526,7 +529,17 @@ export default function SettingsPage() {
     } finally {
       setSaving(false);
     }
-  }, [form, sheetLinkInput, driveFolderLinkInput, firmId, router, setCloudLedgerConfig]);
+  }, [
+    form,
+    sheetLinkInput,
+    driveFolderLinkInput,
+    firmId,
+    userId,
+    userOutboundEmail,
+    userAppPassword,
+    router,
+    setCloudLedgerConfig,
+  ]);
 
   if (isFirmLoading) {
     return (
@@ -822,6 +835,7 @@ export default function SettingsPage() {
                   value={userOutboundEmail}
                   onChange={(e) => setUserOutboundEmail(e.target.value)}
                   placeholder="yourname@gmail.com"
+                  autoComplete="off"
                 />
                 <Field
                   label="My Gmail App Password"
@@ -829,6 +843,7 @@ export default function SettingsPage() {
                   type="password"
                   value={userAppPassword}
                   onChange={(e) => setUserAppPassword(e.target.value)}
+                  autoComplete="new-password"
                   placeholder={
                     hasSavedAppPassword
                       ? "Saved (leave blank to keep current)"
