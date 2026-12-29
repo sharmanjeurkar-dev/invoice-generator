@@ -7,7 +7,7 @@ Purpose:
     administrator approves a new team member on `/team`.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 import os
 import smtplib
@@ -51,7 +51,8 @@ def send_user_approval_receipt_email(
         }
 
     receipt_id = f"ONB-{uuid.uuid4().hex[:8].upper()}"
-    timestamp_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    timestamp_ist = datetime.now(ist_tz).strftime("%Y-%m-%d %H:%M:%S IST")
     display_firm = (firm_name or "Your Law Firm").strip() or "Your Law Firm"
     display_user = (approved_user_name or approved_user_email).strip()
 
@@ -72,7 +73,7 @@ def send_user_approval_receipt_email(
         f"Approved User:  {display_user} ({approved_user_email.strip()})\n"
         f"Assigned Role:  {approved_user_role}\n"
         f"Status:         Approved (2FA Verified by Firm Admin)\n"
-        f"Timestamp:      {timestamp_utc}\n\n"
+        f"Timestamp:      {timestamp_ist}\n\n"
         f"This email serves as an official record that {display_user} has been "
         f"granted access to {display_firm}'s workspace.\n"
     )

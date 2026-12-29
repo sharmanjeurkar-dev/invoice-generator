@@ -13,7 +13,7 @@ Note on Google Sheets / Spreadsheet Serialization:
     prefixed strings when writing back via `to_sheet_row()`.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, List, Literal, Optional
 import uuid
 
@@ -53,9 +53,12 @@ TransactionType = Literal["EARNING", "EXPENSE"]
 _FORMULA_TRIGGER_PREFIXES = ("=", "+", "-", "@")
 
 
+IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
+
+
 def current_utc_iso_timestamp() -> str:
-    """Returns the current UTC timestamp formatted as an ISO-8601 string."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """Returns the current IST (UTC+05:30) timestamp formatted as an ISO-8601 string."""
+    return datetime.now(IST_TIMEZONE).strftime("%Y-%m-%dT%H:%M:%S+05:30")
 
 
 def sanitize_spreadsheet_text(raw_value: Optional[str]) -> str:

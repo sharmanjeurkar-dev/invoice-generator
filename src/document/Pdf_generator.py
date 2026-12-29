@@ -1,5 +1,5 @@
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from jinja2 import Environment, FileSystemLoader
 
@@ -15,7 +15,8 @@ def generate_invoice_pdf(
 ):
 
     due_duration = 22
-    today = datetime.now()
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    today = datetime.now(ist_tz)
     due_date = today + timedelta(due_duration)
 
     invoice_dict["invoice_number"] = invoice_dict.get("invoice_number") or "INV-UNKNOWN"
