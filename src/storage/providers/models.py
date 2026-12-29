@@ -226,6 +226,9 @@ class WorkbookInitializationResult(BaseModel):
     workbook_title: str
     invoices_folder_id: Optional[str] = None
     invoices_folder_url: Optional[str] = None
+    workbook_is_public: bool = False
+    invoices_folder_is_public: bool = False
+    security_warning: Optional[str] = None
 
 
 class StorageConnectionContext(BaseModel):

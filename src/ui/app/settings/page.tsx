@@ -145,6 +145,7 @@ export default function SettingsPage() {
   const [uploading, setUploading] = useState(false);
   const [showSuccess, setShowSuccess] = useState(false);
   const [googleStatusMessage, setGoogleStatusMessage] = useState("");
+  const [sharingSecurityWarning, setSharingSecurityWarning] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
 
   const pendingRedirectRef = useRef<{
@@ -222,8 +223,12 @@ export default function SettingsPage() {
         });
 
         setGoogleStatusMessage(
-          `Connected "${initData.workbook_title || "Firm Ledger"}" with Clients and Transactions tabs ready.`
+          `Connected "${initData.workbook_title || "Firm Ledger"}" with Clients and Transactions tabs ready.` +
+            (initData.security_warning
+              ? ""
+              : " Access privacy verified: Restricted to invited firm members.")
         );
+        setSharingSecurityWarning(initData.security_warning || null);
       } catch (err: unknown) {
         setErrorMsg(
           err instanceof Error
@@ -627,6 +632,16 @@ export default function SettingsPage() {
                   <div className="flex items-start gap-2 rounded-lg border border-[#bbf7d0] bg-[#f0fdf4] px-3.5 py-2.5 text-[13px] text-[#166534]">
                     <CheckCircle2 className="h-4 w-4 mt-0.5 shrink-0" aria-hidden={true} />
                     <span>{googleStatusMessage}</span>
+                  </div>
+                )}
+
+                {sharingSecurityWarning && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-[13px] text-[#991b1b]"
+                  >
+                    <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" aria-hidden={true} />
+                    <span>{sharingSecurityWarning}</span>
                   </div>
                 )}
               </div>

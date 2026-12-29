@@ -187,20 +187,78 @@ class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
             f"Google Sheets API error during {operation_label}: {error_reason}"
         )
 
+    async def check_drive_item_is_public(self, file_or_folder_id: str) -> bool:
+        """
+        Inspects Google Drive v3 `/permissions` for `file_or_folder_id`.
+        Returns True if ANY permission has `type == "anyone"` (meaning the file
+        or folder is publicly accessible via "Anyone with the link"), or False
+        if access is Restricted to invited firm members/owner.
+        """
+        cleaned_id = (file_or_folder_id or "").strip()
+        if not cleaned_id:
+            return False
+
+        try:
+            async with self._create_http_client() as client:
+                perm_res = await client.get(
+                    f"{GOOGLE_DRIVE_FILES_API_URL}/{cleaned_id}/permissions",
+                    params={"fields": "permissions(id,type,role)"},
+                )
+                if perm_res.status_code != 200:
+                    return False
+                permissions = perm_res.json().get("permissions", [])
+                return any(
+                    str(perm.get("type", "")).lower() == "anyone"
+                    for perm in permissions
+                )
+        except Exception:
+            return False
+
+    async def _attach_sharing_security_audit(
+        self, result: WorkbookInitializationResult
+    ) -> WorkbookInitializationResult:
+        """Audits both the linked Sheet and Drive Invoices folder for public link exposure."""
+        sheet_public = await self.check_drive_item_is_public(result.workbook_id)
+        folder_public = (
+            await self.check_drive_item_is_public(result.invoices_folder_id)
+            if result.invoices_folder_id
+            else False
+        )
+        result.workbook_is_public = sheet_public
+        result.invoices_folder_is_public = folder_public
+
+        exposed_items: List[str] = []
+        if sheet_public:
+            exposed_items.append("Google Sheet")
+        if folder_public:
+            exposed_items.append("Google Drive Invoices folder")
+
+        if exposed_items:
+            joined = " and ".join(exposed_items)
+            result.security_warning = (
+                f"Security Warning: Your linked {joined} is currently shared with "
+                "'Anyone with the link'. Change its Google Drive sharing setting to "
+                "'Restricted' immediately so only invited firm members can access it."
+            )
+        else:
+            result.security_warning = None
+
+        return result
+
     async def initialize_firm_workbook(
         self, firm_name: str
     ) -> WorkbookInitializationResult:
         """
         Creates a new `<Firm Name> - Ledger` Google Sheet with `Clients` and
         `Transactions` tabs (or validates/repairs tabs on an existing `workbook_id`
-        if one was explicitly supplied).
+        if one was explicitly supplied) and audits Drive sharing privacy.
         """
         if (self.connection_context.workbook_id or "").strip():
             result = await self.ensure_workbook_tabs_exist()
             folder_id = await self.ensure_invoices_folder_exists(firm_name or result.workbook_title)
             result.invoices_folder_id = folder_id
             result.invoices_folder_url = f"https://drive.google.com/drive/folders/{folder_id}"
-            return result
+            return await self._attach_sharing_security_audit(result)
 
         clean_firm_title = (firm_name or "Law Firm").strip() or "Law Firm"
         workbook_title = f"{clean_firm_title} - Ledger"
@@ -257,13 +315,14 @@ class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
 
         invoices_folder_id = await self.ensure_invoices_folder_exists(clean_firm_title)
 
-        return WorkbookInitializationResult(
+        init_result = WorkbookInitializationResult(
             workbook_id=spreadsheet_id,
             workbook_url=spreadsheet_url,
             workbook_title=workbook_title,
             invoices_folder_id=invoices_folder_id,
             invoices_folder_url=f"https://drive.google.com/drive/folders/{invoices_folder_id}",
         )
+        return await self._attach_sharing_security_audit(init_result)
 
     async def ensure_workbook_tabs_exist(self) -> WorkbookInitializationResult:
         """

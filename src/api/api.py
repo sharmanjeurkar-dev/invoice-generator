@@ -51,6 +51,9 @@ from src.document.invoice_storage import (
 )
 from src.document.Pdf_generator import generate_invoice_pdf
 from src.intelligence.llm.llma_service import generate_json_for_invoice_from_prompt
+from src.intelligence.tools.onboarding_receipt_email import (
+    send_user_approval_receipt_email,
+)
 from src.storage.providers.analytics import build_financial_analysis_summary
 from src.storage.providers.base import (
     BaseFirmStorageProvider,
@@ -584,13 +587,40 @@ async def approve_team_member(firm_id: str, target_user_id: str):
             UPDATE public.profiles
             SET status = 'approved'
             WHERE firm_id = $1::uuid AND id = $2::uuid
-            RETURNING status;
+            RETURNING status, full_name, email, role;
             """,
             firm_id,
             target_user_id,
         )
         if updated_row and updated_row["status"] == "approved":
-            return {"status": "success", "message": "User approved"}
+            firm_row = await connection.fetchrow(
+                """
+                SELECT firm_name, email_sender, contact_email
+                FROM public.firm_settings
+                WHERE id = $1::uuid;
+                """,
+                firm_id,
+            )
+            firm_name = (firm_row["firm_name"] if firm_row else None) or "Your Law Firm"
+            sender_email = (firm_row["email_sender"] if firm_row else None) or ""
+            contact_email = (firm_row["contact_email"] if firm_row else None) or sender_email
+
+            receipt_result = await anyio.to_thread.run_sync(
+                send_user_approval_receipt_email,
+                firm_name,
+                sender_email,
+                updated_row["full_name"] or "",
+                updated_row["email"] or "",
+                updated_row["role"] or "member",
+                contact_email,
+            )
+            return {
+                "status": "success",
+                "message": "User approved",
+                "receipt_email_sent": receipt_result["sent"],
+                "receipt_id": receipt_result["receipt_id"],
+                "receipt_message": receipt_result["message"],
+            }
         return {"status": "error", "message": "Could not update user."}
     except Exception as error:
         return {"status": "error", "error": str(error)}
@@ -798,6 +828,9 @@ async def initialize_firm_cloud_ledger(
             "workbook_title": workbook_info.workbook_title,
             "invoices_folder_id": workbook_info.invoices_folder_id,
             "invoices_folder_url": workbook_info.invoices_folder_url,
+            "workbook_is_public": workbook_info.workbook_is_public,
+            "invoices_folder_is_public": workbook_info.invoices_folder_is_public,
+            "security_warning": workbook_info.security_warning,
         }
     except CloudStorageError as storage_err:
         return translate_storage_error_to_json_response(storage_err)
