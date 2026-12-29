@@ -33,14 +33,14 @@ def send_user_approval_receipt_email(
     onboarding using the approving admin's own Gmail credentials.
     Returns a structured status dict (`sent`, `receipt_id`, `message`).
     """
-    resolved_password = (app_password or os.getenv("APP_PASSWORD") or "").strip()
-    resolved_sender = (sender_email or os.getenv("SENDER_EMAIL") or "").strip()
+    resolved_password = (app_password or "").strip()
+    resolved_sender = (sender_email or "").strip()
 
     if not resolved_sender or not resolved_password:
         return {
             "sent": False,
             "receipt_id": None,
-            "message": "Outbound email sender or APP_PASSWORD is not configured.",
+            "message": "Your personal outbound Gmail address or App Password is not configured in Settings.",
         }
 
     if not approved_user_email or not approved_user_email.strip():

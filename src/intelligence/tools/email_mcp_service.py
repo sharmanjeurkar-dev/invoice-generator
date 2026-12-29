@@ -28,8 +28,8 @@ def send_invoice_on_email(
     firm_name: str = "Our Legal Firm",
 ) -> str:
     """Sends a generated invoice PDF from the individual lawyer's Gmail account."""
-    resolved_sender = (sender_email or os.getenv("SENDER_EMAIL") or "").strip()
-    resolved_password = (app_password or os.getenv("APP_PASSWORD") or "").strip()
+    resolved_sender = (sender_email or "").strip()
+    resolved_password = (app_password or "").strip()
 
     if not resolved_sender or not resolved_password:
         return "Error: Sender Gmail address or App Password is not configured for this user."

@@ -130,7 +130,7 @@ export default function LoginPage() {
                   onChange={(e) => setFirmName(e.target.value)}
                   className="field-input w-full rounded-lg pl-10 pr-3.5 py-2.5 text-[14px]"
                   style={{ color: "#1A1A1A" }}
-                  placeholder="Pentacles Legal"
+                  placeholder="Firm Name"
                 />
               </div>
             </div>
