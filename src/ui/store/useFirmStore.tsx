@@ -1,38 +1,65 @@
-import { create } from 'zustand'
-import { persist } from 'zustand/middleware'
+import { create } from "zustand";
+import { persist } from "zustand/middleware";
 
-interface AuthState {
+interface FirmAuthAndStorageState {
   userId: string | null;
   firmId: string | null;
-  isLoading: boolean; // 👈 1. Add isLoading
-  
+  isLoading: boolean;
+  storageProvider: "google" | null;
+  workbookId: string | null;
+  invoicesFolderId: string | null;
+
   setAuth: (userId: string | null, firmId: string | null) => void;
   setFirmId: (id: string | null) => void;
-  setLoading: (loading: boolean) => void; // 👈 2. Add setLoading
+  setLoading: (loading: boolean) => void;
+  setCloudLedgerConfig: (config: {
+    storageProvider: "google" | null;
+    workbookId: string | null;
+    invoicesFolderId: string | null;
+  }) => void;
 }
 
-export const useFirmStore = create<AuthState>()(
+export const useFirmStore = create<FirmAuthAndStorageState>()(
   persist(
     (set) => ({
       userId: null,
       firmId: null,
-      isLoading: true, // 👈 3. Start as true so the UI can show a spinner initially
-      
-      // 4. Update setAuth to also turn off the loading state
-      setAuth: (userId, firmId) => set({ userId, firmId, isLoading: false }),
-      
+      isLoading: true,
+      storageProvider: null,
+      workbookId: null,
+      invoicesFolderId: null,
+
+      setAuth: (userId, firmId) =>
+        set((prev) => ({
+          userId,
+          firmId,
+          isLoading: false,
+          ...(userId === null
+            ? { storageProvider: null, workbookId: null, invoicesFolderId: null }
+            : {
+                storageProvider: prev.storageProvider,
+                workbookId: prev.workbookId,
+                invoicesFolderId: prev.invoicesFolderId,
+              }),
+        })),
+
       setFirmId: (id) => set({ firmId: id }),
-      
-      // 5. Implement setLoading
+
       setLoading: (loading) => set({ isLoading: loading }),
+
+      setCloudLedgerConfig: ({ storageProvider, workbookId, invoicesFolderId }) =>
+        set({ storageProvider, workbookId, invoicesFolderId }),
     }),
     {
-      name: 'ledger-auth-storage', 
-      // 6. 🛡️ CRITICAL: Tell Zustand NOT to save 'isLoading' to local storage
-      partialize: (state) => ({ 
-        userId: state.userId, 
-        firmId: state.firmId 
+      name: "ledger-auth-storage",
+      // Exclude `isLoading` from localStorage so page loads start cleanly
+      partialize: (state) => ({
+        userId: state.userId,
+        firmId: state.firmId,
+        storageProvider: state.storageProvider,
+        workbookId: state.workbookId,
+        invoicesFolderId: state.invoicesFolderId,
       }),
     }
   )
-)
+);

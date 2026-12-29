@@ -85,6 +85,35 @@ def extract_google_drive_file_id(reference_or_url: Optional[str]) -> Optional[st
     return None
 
 
+def extract_google_spreadsheet_id(sheet_url_or_id: Optional[str]) -> Optional[str]:
+    """Extracts a clean `spreadsheetId` from either a full Google Sheets URL or raw ID."""
+    cleaned = (sheet_url_or_id or "").strip()
+    if not cleaned:
+        return None
+    url_match = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]{10,})", cleaned)
+    if url_match:
+        return url_match.group(1)
+    if "/" not in cleaned and re.fullmatch(r"[a-zA-Z0-9_-]{10,}", cleaned):
+        return cleaned
+    return None
+
+
+def extract_google_drive_folder_id(folder_url_or_id: Optional[str]) -> Optional[str]:
+    """Extracts a clean Drive `folder_id` from either a Google Drive folder URL or raw ID."""
+    cleaned = (folder_url_or_id or "").strip()
+    if not cleaned:
+        return None
+    folder_match = re.search(r"/folders/([a-zA-Z0-9_-]{10,})", cleaned)
+    if folder_match:
+        return folder_match.group(1)
+    query_match = re.search(r"[?&]id=([a-zA-Z0-9_-]{10,})", cleaned)
+    if query_match:
+        return query_match.group(1)
+    if "/" not in cleaned and re.fullmatch(r"[a-zA-Z0-9_-]{10,}", cleaned):
+        return cleaned
+    return None
+
+
 def _escape_drive_query_literal(value: str) -> str:
     """Escapes backslashes and single quotes inside Google Drive `q=` search literals."""
     return value.replace("\\", "\\\\").replace("'", "\\'")
@@ -640,27 +669,39 @@ class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
 
     async def ensure_invoices_folder_exists(self, firm_name: str) -> str:
         """
-        Ensures the firm's root `<Firm Name> - Invoices` folder exists in Google
-        Drive (reusing `invoices_folder_id` if already linked or finding an
-        existing folder by name before creating a new one).
+        Ensures the firm's `<Firm Name> - Invoices` folder exists in Google Drive.
+        - If `invoices_folder_id` points directly to `<Firm Name> - Invoices`, reuses it.
+        - If `invoices_folder_id` points to a parent workspace folder pasted by the
+          firm admin, finds or creates `<Firm Name> - Invoices` inside that parent folder.
+        - Otherwise finds or creates `<Firm Name> - Invoices` at Drive root.
         """
-        existing_folder_id = (self.connection_context.invoices_folder_id or "").strip()
+        existing_folder_id = extract_google_drive_folder_id(
+            self.connection_context.invoices_folder_id
+        )
         clean_firm = _normalize_drive_folder_name(firm_name, fallback="Law Firm")
         root_folder_title = f"{clean_firm} - Invoices"
 
         async with self._create_http_client() as client:
+            parent_container_id: Optional[str] = None
             if existing_folder_id:
                 check_res = await client.get(
                     f"{GOOGLE_DRIVE_FILES_API_URL}/{existing_folder_id}",
-                    params={"fields": "id,trashed"},
+                    params={"fields": "id,name,trashed"},
                 )
-                if check_res.status_code == 200 and not check_res.json().get("trashed", False):
-                    return existing_folder_id
+                if check_res.status_code == 200:
+                    folder_meta = check_res.json()
+                    if not folder_meta.get("trashed", False):
+                        existing_name = (folder_meta.get("name") or "").strip()
+                        if existing_name.lower() == root_folder_title.lower():
+                            self.connection_context.invoices_folder_id = existing_folder_id
+                            return existing_folder_id
+                        # Treat the pasted folder as the workspace container holding `<Firm> - Invoices`
+                        parent_container_id = existing_folder_id
 
             resolved_root_id = await self._find_or_create_drive_folder(
                 http_client=client,
                 folder_name=root_folder_title,
-                parent_folder_id=None,
+                parent_folder_id=parent_container_id,
             )
             self.connection_context.invoices_folder_id = resolved_root_id
             return resolved_root_id

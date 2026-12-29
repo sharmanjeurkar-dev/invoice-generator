@@ -60,7 +60,11 @@ from src.storage.providers.base import (
     WorkbookNotConfiguredError,
 )
 from src.storage.providers.factory import create_firm_storage_provider
-from src.storage.providers.google_provider import extract_google_drive_file_id
+from src.storage.providers.google_provider import (
+    extract_google_drive_file_id,
+    extract_google_drive_folder_id,
+    extract_google_spreadsheet_id,
+)
 from src.storage.providers.models import (
     ClientRecord,
     StorageConnectionContext,
@@ -745,12 +749,16 @@ async def initialize_firm_cloud_ledger(
             or (firm_settings.get("firm_name") or "").strip()
             or "Law Firm"
         )
+        parsed_workbook_id = extract_google_spreadsheet_id(payload.existing_workbook_id)
+        parsed_folder_id = extract_google_drive_folder_id(
+            payload.existing_invoices_folder_id
+        ) or firm_settings.get("invoices_folder_id")
+
         context = StorageConnectionContext(
             provider="google",
             access_token=(x_storage_token or "").strip(),
-            workbook_id=(payload.existing_workbook_id or "").strip() or None,
-            invoices_folder_id=(payload.existing_invoices_folder_id or "").strip()
-            or firm_settings.get("invoices_folder_id"),
+            workbook_id=parsed_workbook_id,
+            invoices_folder_id=parsed_folder_id,
         )
         storage_provider = create_firm_storage_provider(context)
         workbook_info = await storage_provider.initialize_firm_workbook(resolved_firm_name)
