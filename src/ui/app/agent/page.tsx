@@ -18,6 +18,7 @@ import {
 } from "recharts";
 import html2canvas from "html2canvas";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useFirmStore } from "../../store/useFirmStore";
 import {
   clearStoredGoogleAccessToken,
@@ -35,6 +36,7 @@ import {
   User,
   ExternalLink,
   FileSpreadsheet,
+  LogOut,
 } from "lucide-react";
 import { supabase } from "../lib/supabaseClient";
 
@@ -110,7 +112,19 @@ function decodeBase64Json<T>(encodedValue: string | null): T | undefined {
 }
 
 function DashboardHeader() {
+  const router = useRouter();
   const [userName, setUserName] = useState("User");
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  const handleLogout = async () => {
+    setLoggingOut(true);
+    try {
+      clearStoredGoogleAccessToken();
+      await supabase.auth.signOut();
+    } finally {
+      router.replace("/login");
+    }
+  };
 
   useEffect(() => {
     const fetchUserProfile = async () => {
@@ -155,8 +169,17 @@ function DashboardHeader() {
           <div className="w-8 h-8 rounded-full bg-[#1f3864]/10 flex items-center justify-center">
             <User className="w-4 h-4 text-[#1f3864]" aria-hidden={true} />
           </div>
-          <span className="text-sm font-medium text-[#1a1a1a]">{userName}</span>
+          <span className="text-sm font-medium text-[#1a1a1a] hidden sm:inline">{userName}</span>
         </div>
+        <button
+          type="button"
+          onClick={handleLogout}
+          disabled={loggingOut}
+          className="inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[#991b1b] hover:text-[#7f1d1d] bg-white hover:bg-[#fef2f2] border border-[#fecaca] px-3.5 py-2 rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-[#991b1b]/25 disabled:opacity-60"
+        >
+          <LogOut className="w-4 h-4" aria-hidden={true} />
+          <span>{loggingOut ? "Signing out..." : "Log Out"}</span>
+        </button>
       </div>
     </header>
   );

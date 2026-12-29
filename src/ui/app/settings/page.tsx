@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "../lib/supabaseClient";
 import {
+  clearStoredGoogleAccessToken,
   consumeGoogleOAuthRedirectCallback,
   getStoredGoogleAccessToken,
   parseGoogleDriveFolderId,
@@ -24,6 +25,7 @@ import {
   AlertCircle,
   FileSpreadsheet,
   ExternalLink,
+  LogOut,
 } from "lucide-react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
@@ -555,12 +557,26 @@ export default function SettingsPage() {
               Configure your invoice header details and connect your firm&apos;s Google Sheet and Drive folder.
             </p>
           </div>
-          <Link
-            href="/agent"
-            className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[#d1d5db] bg-white px-4 py-2 text-[13px] font-medium text-[#1f3864] hover:bg-[#f3f4f6] focus:outline-none focus:ring-2 focus:ring-[#1f3864]/25 transition-colors self-start"
-          >
-            Back to Workspace
-          </Link>
+          <div className="flex items-center gap-2.5 self-start">
+            <Link
+              href="/agent"
+              className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-[#d1d5db] bg-white px-4 py-2 text-[13px] font-medium text-[#1f3864] hover:bg-[#f3f4f6] focus:outline-none focus:ring-2 focus:ring-[#1f3864]/25 transition-colors"
+            >
+              Back to Workspace
+            </Link>
+            <button
+              type="button"
+              onClick={async () => {
+                clearStoredGoogleAccessToken();
+                await supabase.auth.signOut();
+                router.replace("/login");
+              }}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-[#fecaca] bg-white px-4 py-2 text-[13px] font-medium text-[#991b1b] hover:bg-[#fef2f2] focus:outline-none focus:ring-2 focus:ring-[#991b1b]/25 transition-colors"
+            >
+              <LogOut className="w-4 h-4" aria-hidden={true} />
+              <span>Log Out</span>
+            </button>
+          </div>
         </div>
 
         <div className="relative bg-white border border-[#e5e7eb] rounded-2xl shadow-sm overflow-hidden">

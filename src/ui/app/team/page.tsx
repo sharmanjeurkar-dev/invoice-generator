@@ -1,13 +1,17 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import { useRouter } from "next/navigation";
 import { useFirmStore } from "../../store/useFirmStore";
+import { supabase } from "../lib/supabaseClient";
+import { clearStoredGoogleAccessToken } from "../lib/cloudStorageAuth";
 import MfaModal from "../../components/MFAmodel";
-import { ShieldCheck, UserCheck, Clock, Loader2 } from "lucide-react";
+import { ShieldCheck, UserCheck, Clock, Loader2, LogOut } from "lucide-react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
 export default function TeamDashboard() {
+  const router = useRouter();
   const { firmId } = useFirmStore();
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -69,14 +73,28 @@ export default function TeamDashboard() {
       )}
 
       <div className="max-w-4xl mx-auto bg-white border border-[#e5e7eb] rounded-2xl shadow-sm overflow-hidden">
-        <div className="p-6 border-b border-[#e5e7eb] bg-gray-50 flex justify-between items-center">
+        <div className="p-6 border-b border-[#e5e7eb] bg-gray-50 flex justify-between items-center gap-4">
           <div>
             <h1 className="text-xl font-bold text-[#1a1a1a] flex items-center gap-2">
               <ShieldCheck className="w-5 h-5 text-[#1f3864]" />
               Team Access Management
             </h1>
-            <p className="text-sm text-[#6b7280] mt-1">Approve pending members before they can access firm ledgers.</p>
+            <p className="text-sm text-[#6b7280] mt-1">
+              Approve pending lawyers to grant them access to the firm workspace.
+            </p>
           </div>
+          <button
+            type="button"
+            onClick={async () => {
+              clearStoredGoogleAccessToken();
+              await supabase.auth.signOut();
+              router.replace("/login");
+            }}
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#fecaca] bg-white px-3.5 py-2 text-xs font-medium text-[#991b1b] hover:bg-[#fef2f2] transition-colors shrink-0"
+          >
+            <LogOut className="w-4 h-4" aria-hidden={true} />
+            <span>Log Out</span>
+          </button>
         </div>
 
         <div className="p-0">
