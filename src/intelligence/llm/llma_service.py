@@ -1,108 +1,131 @@
+"""
+LLM Inference Service (NVIDIA NIM — Llama 3.1 8B Instruct).
+
+Converts natural-language billing, expense, client-update, and reporting prompts
+into structured JSON payloads governed by `config/system_prompt.txt`.
+
+Zero-PII Logging Policy:
+    Raw prompts and raw AI JSON outputs contain confidential law-firm client
+    names, addresses, and financial totals. They are NEVER printed to stdout/stderr
+    so AWS Lambda CloudWatch logs remain completely free of client PII and earnings.
+"""
+
 import json
 import os
 import sys
 import time
+from typing import Any, Dict
 
 from dotenv import load_dotenv
 from openai import OpenAI
 
-# 1. Load environment variables
 load_dotenv()
 
-# 2. Configure the NVIDIA NIM SDK
-client = OpenAI(
-    base_url="https://integrate.api.nvidia.com/v1", api_key=os.getenv("NVIDIA_API_KEY")
+NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
+DEFAULT_LLM_MODEL = os.getenv("NVIDIA_MODEL", "qwen/qwen4-35b-a3b")
+MAX_INFERENCE_RETRIES = 3
+
+llm_client = OpenAI(
+    base_url=NVIDIA_NIM_BASE_URL,
+    api_key=os.getenv("NVIDIA_API_KEY"),
 )
 
-# 3. Dynamic path routing (Safe for Local Mac and Production Docker)
+# Resolve project root dynamically (works on both local macOS and AWS Lambda Docker)
 current_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.abspath(os.path.join(current_dir, "../../.."))
-sys.path.insert(0, project_root)
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
 
-system_promt_file_path = os.path.join(project_root, "config", "system_prompt.txt")
+system_prompt_file_path = os.path.join(project_root, "config", "system_prompt.txt")
+with open(system_prompt_file_path, "r", encoding="utf-8") as prompt_file:
+    SYSTEM_INSTRUCTION = prompt_file.read().strip()
 
-with open(system_promt_file_path, "r", encoding="utf-8") as f:
-    system_instruction = f.read().strip()
+
+def _strip_markdown_fences(raw_text: str) -> str:
+    """Removes optional ```json ... ``` fences if the model wrapped its JSON output."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```json"):
+        cleaned = cleaned[7:]
+    elif cleaned.startswith("```"):
+        cleaned = cleaned[3:]
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3]
+    return cleaned.strip()
 
 
-def generate_json_for_invoice_from_prompt(query: str) -> dict:
-    print("\n--- SENDING PROMPT TO NVIDIA NIM (meta/llama-3.1-8b-instruct) ---")
+def generate_json_for_invoice_from_prompt(user_query: str) -> Dict[str, Any]:
+    """
+    Sends `user_query` to the configured LLM with exponential backoff and parses
+    the structured JSON response without logging sensitive prompt or response content.
+    """
+    raw_model_output = ""
 
-    max_retries = 3
-    raw_content = ""
-
-    # Exponential Backoff Loop for Rate Limits
-    for attempt in range(max_retries):
+    for attempt_index in range(MAX_INFERENCE_RETRIES):
         try:
-            response = client.chat.completions.create(
-                model="meta/llama-3.1-8b-instruct",
+            completion = llm_client.chat.completions.create(
+                model=DEFAULT_LLM_MODEL,
                 messages=[
                     {
                         "role": "system",
-                        "content": f"{system_instruction}\n\nIMPORTANT: Return ONLY valid JSON. No conversational text. No markdown blocks.",
+                        "content": (
+                            f"{SYSTEM_INSTRUCTION}\n\n"
+                            "IMPORTANT: Return ONLY valid JSON. No conversational text. No markdown blocks."
+                        ),
                     },
                     {
                         "role": "user",
-                        # Only send the user's query here, not the system prompt again!
-                        "content": f"USER PROMPT:\n{query}",
+                        "content": f"USER PROMPT:\n{user_query}",
                     },
                 ],
                 temperature=0.1,
                 max_tokens=2048,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
+            raw_model_output = (completion.choices[0].message.content or "").strip()
+            break
 
-            raw_content = response.choices[0].message.content.strip()
-            break  # Success! Break out of the retry loop
-
-        except Exception as e:
-            print(f"⚠️ Unexpected Error on attempt {attempt + 1}: {e}")
-            if attempt == max_retries - 1:
+        except Exception as error:
+            # Log only the exception class/type rather than prompt payloads
+            print(
+                f"⚠️ LLM request failed on attempt {attempt_index + 1}/{MAX_INFERENCE_RETRIES}: "
+                f"{type(error).__name__}"
+            )
+            if attempt_index == MAX_INFERENCE_RETRIES - 1:
                 return {
                     "status": "error",
-                    "message": "An unexpected error occurred after multiple retries.",
+                    "message": "An unexpected error occurred while contacting the AI service.",
                 }
-            time.sleep(2**attempt)
+            time.sleep(2**attempt_index)
 
-    print(f"\n--- RAW AI RESPONSE ---\n{raw_content}\n-----------------------\n")
+    unwrapped_output = _strip_markdown_fences(raw_model_output)
+    json_start_idx = unwrapped_output.find("{")
+    json_end_idx = unwrapped_output.rfind("}")
 
-    # Safe Markdown Stripper
-    if raw_content.startswith("```json"):
-        raw_content = raw_content[7:]
-    if raw_content.endswith("```"):
-        raw_content = raw_content[:-3]
+    if json_start_idx == -1 or json_end_idx == -1:
+        # Non-JSON plain-text fallback is treated as a clarification question
+        return {"status": "clarification", "message": raw_model_output}
 
-    # Find the first '{' and the last '}' to safely extract JSON
-    start_idx = raw_content.find("{")
-    end_idx = raw_content.rfind("}")
+    json_candidate = unwrapped_output[json_start_idx : json_end_idx + 1]
+    try:
+        parsed_json: Dict[str, Any] = json.loads(json_candidate, strict=False)
+    except json.JSONDecodeError:
+        # Do NOT print `json_candidate` — it may contain partial client PII or amounts
+        print("⚠️ LLM returned malformed JSON payload (content redacted for privacy).")
+        return {"status": "error", "message": "AI returned malformed data."}
 
-    if start_idx != -1 and end_idx != -1:
-        cleaned_response = raw_content[start_idx : end_idx + 1]
+    if parsed_json.get("status") == "clarification":
+        return parsed_json
 
-        try:
-            parsed_json = json.loads(cleaned_response, strict=False)
-
-            # Catch clarifications
-            if parsed_json.get("status") == "clarification":
-                return parsed_json
-
-            print("\n" + "=" * 50)
-            print("               AGENT OUTPUT")
-            print("=" * 50 + "\n")
-            print("🟢 STATUS: [GENERATION MODE] - Final JSON Generated Successfully:\n")
-
-            return {"status": "success", "data": parsed_json}
-
-        except json.JSONDecodeError:
-            print(f"⚠️ Failed to parse JSON from AI: {cleaned_response}")
-            return {"status": "error", "message": "AI returned malformed data."}
-    else:
-        return {"status": "clarification", "message": raw_content}
+    detected_action = parsed_json.get("action", "unknown")
+    print(f"🟢 LLM inference succeeded (action={detected_action}).")
+    return {"status": "success", "data": parsed_json}
 
 
-# Alias function
-def generate_json_from_prompt(query: str) -> dict:
+def generate_json_from_prompt(query: str) -> Dict[str, Any]:
+    """Backwards-compatible alias for `generate_json_for_invoice_from_prompt`."""
     return generate_json_for_invoice_from_prompt(query)
 
 
-def text_to_json(text: str, key: str = "Prompt"):
+def text_to_json(text: str, key: str = "Prompt") -> str:
+    """Serializes a key-text pair into compact JSON."""
     return json.dumps([key, text], separators=(",", ":"))

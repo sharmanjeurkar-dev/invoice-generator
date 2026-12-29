@@ -12,8 +12,16 @@ if (!supabaseUrl || !supabaseAnonKey) {
   }
 }
 
-// Fall back to empty strings during build to prevent compilation crashes
+// Fall back to empty strings during build to prevent compilation crashes.
+// `detectSessionInUrl: false` is critical so Supabase Auth does not intercept
+// Google OAuth `#access_token=...` fragments when redirecting back to /settings.
 export const supabase = createClient(
-  supabaseUrl || 'https://placeholder-url.supabase.co', 
-  supabaseAnonKey || 'placeholder-anon-key'
+  supabaseUrl || 'https://placeholder-url.supabase.co',
+  supabaseAnonKey || 'placeholder-anon-key',
+  {
+    auth: {
+      detectSessionInUrl: false,
+      persistSession: true,
+    },
+  }
 );
