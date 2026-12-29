@@ -289,7 +289,7 @@ async def fetch_user_email_credentials(user_id: Optional[str]) -> Tuple[str, str
     try:
         row = await connection.fetchrow(
             """
-            SELECT outbound_email, email, email_app_password
+            SELECT outbound_email, email_app_password
             FROM public.profiles
             WHERE id = $1::uuid;
             """,
@@ -297,7 +297,7 @@ async def fetch_user_email_credentials(user_id: Optional[str]) -> Tuple[str, str
         )
         if not row:
             return "", ""
-        sender = (row["outbound_email"] or row["email"] or "").strip()
+        sender = (row["outbound_email"] or "").strip()
         password = (row["email_app_password"] or "").strip()
         return sender, password
     except Exception:
@@ -614,7 +614,7 @@ async def get_user_email_config(user_id: str):
         connection = await open_supabase_connection()
         row = await connection.fetchrow(
             """
-            SELECT outbound_email, email, email_app_password
+            SELECT outbound_email, email_app_password
             FROM public.profiles
             WHERE id = $1::uuid;
             """,
@@ -623,7 +623,7 @@ async def get_user_email_config(user_id: str):
         if not row:
             return {"outbound_email": "", "has_app_password": False}
         return {
-            "outbound_email": (row["outbound_email"] or row["email"] or "").strip(),
+            "outbound_email": (row["outbound_email"] or "").strip(),
             "has_app_password": bool((row["email_app_password"] or "").strip()),
         }
     except Exception as error:
