@@ -26,15 +26,17 @@ def send_user_approval_receipt_email(
     approved_user_email: str,
     approved_user_role: str = "member",
     admin_copy_email: Optional[str] = None,
+    app_password: Optional[str] = None,
 ) -> dict:
     """
     Dispatches an online approval receipt email via SMTP_SSL as proof of team
-    onboarding. Returns a structured status dict (`sent`, `receipt_id`, `message`).
+    onboarding using the approving admin's own Gmail credentials.
+    Returns a structured status dict (`sent`, `receipt_id`, `message`).
     """
-    app_password = os.getenv("APP_PASSWORD")
+    resolved_password = (app_password or os.getenv("APP_PASSWORD") or "").strip()
     resolved_sender = (sender_email or os.getenv("SENDER_EMAIL") or "").strip()
 
-    if not resolved_sender or not app_password:
+    if not resolved_sender or not resolved_password:
         return {
             "sent": False,
             "receipt_id": None,
@@ -78,7 +80,7 @@ def send_user_approval_receipt_email(
 
     try:
         with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
-            smtp.login(user=resolved_sender, password=app_password)
+            smtp.login(user=resolved_sender, password=resolved_password)
             smtp.send_message(message)
         return {
             "sent": True,

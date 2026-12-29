@@ -56,15 +56,28 @@ def migrate_firm_settings_for_cloud_ledger() -> None:
                 """
             )
 
-            # Verify that the expected columns now exist on public.firm_settings.
+            # Add per-user outbound Gmail SMTP credentials on `public.profiles`
+            # so each individual lawyer sends invoices from their own email account.
             cursor.execute(
                 """
-                SELECT column_name, data_type
+                ALTER TABLE public.profiles
+                ADD COLUMN IF NOT EXISTS outbound_email TEXT,
+                ADD COLUMN IF NOT EXISTS email_app_password TEXT;
+                """
+            )
+
+            # Verify that the expected columns now exist on firm_settings and profiles.
+            cursor.execute(
+                """
+                SELECT table_name, column_name, data_type
                 FROM information_schema.columns
                 WHERE table_schema = 'public'
-                  AND table_name = 'firm_settings'
-                  AND column_name IN ('storage_provider', 'workbook_id', 'invoices_folder_id')
-                ORDER BY column_name;
+                  AND (
+                    (table_name = 'firm_settings' AND column_name IN ('storage_provider', 'workbook_id', 'invoices_folder_id'))
+                    OR
+                    (table_name = 'profiles' AND column_name IN ('outbound_email', 'email_app_password'))
+                  )
+                ORDER BY table_name, column_name;
                 """
             )
             verified_columns: List[Tuple[str, str]] = cursor.fetchall()

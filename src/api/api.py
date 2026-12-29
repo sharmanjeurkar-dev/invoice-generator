@@ -206,6 +206,11 @@ class ConfirmClientSaveRequestModel(BaseModel):
     overwrite_existing: bool = False
 
 
+class UserEmailConfigModel(BaseModel):
+    outbound_email: str
+    app_password: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # FastAPI App & CORS Setup
 # ---------------------------------------------------------------------------
@@ -269,6 +274,34 @@ async def fetch_firm_settings_row(firm_id: str) -> Dict[str, Any]:
             firm_id,
         )
         return dict(record) if record else {}
+    finally:
+        await connection.close()
+
+
+async def fetch_user_email_credentials(user_id: Optional[str]) -> Tuple[str, str]:
+    """
+    Fetches the individual lawyer's `(outbound_email, email_app_password)` from
+    `public.profiles`. Returns `("", "")` if not configured yet.
+    """
+    if not user_id:
+        return "", ""
+    connection = await open_supabase_connection()
+    try:
+        row = await connection.fetchrow(
+            """
+            SELECT outbound_email, email, email_app_password
+            FROM public.profiles
+            WHERE id = $1::uuid;
+            """,
+            user_id,
+        )
+        if not row:
+            return "", ""
+        sender = (row["outbound_email"] or row["email"] or "").strip()
+        password = (row["email_app_password"] or "").strip()
+        return sender, password
+    except Exception:
+        return "", ""
     finally:
         await connection.close()
 
@@ -573,8 +606,69 @@ def user_confirmed_client_update_in_chat(
 # ---------------------------------------------------------------------------
 
 
+@app.get("/api/users/{user_id}/email-config")
+async def get_user_email_config(user_id: str):
+    """Returns the user's configured outbound Gmail address and whether an App Password is saved."""
+    connection = None
+    try:
+        connection = await open_supabase_connection()
+        row = await connection.fetchrow(
+            """
+            SELECT outbound_email, email, email_app_password
+            FROM public.profiles
+            WHERE id = $1::uuid;
+            """,
+            user_id,
+        )
+        if not row:
+            return {"outbound_email": "", "has_app_password": False}
+        return {
+            "outbound_email": (row["outbound_email"] or row["email"] or "").strip(),
+            "has_app_password": bool((row["email_app_password"] or "").strip()),
+        }
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
+    finally:
+        if connection is not None:
+            await connection.close()
+
+
+@app.post("/api/users/{user_id}/email-config")
+async def update_user_email_config(user_id: str, payload: UserEmailConfigModel):
+    """Saves per-user outbound Gmail address and optional 16-char Gmail App Password."""
+    connection = None
+    try:
+        cleaned_email = (payload.outbound_email or "").strip()
+        cleaned_password = (payload.app_password or "").strip() or None
+        connection = await open_supabase_connection()
+        await connection.execute(
+            """
+            UPDATE public.profiles
+            SET outbound_email = $2,
+                email_app_password = COALESCE($3, email_app_password)
+            WHERE id = $1::uuid;
+            """,
+            user_id,
+            cleaned_email,
+            cleaned_password,
+        )
+        return {
+            "status": "success",
+            "message": "Your personal outbound email settings were saved.",
+        }
+    except Exception as error:
+        raise HTTPException(status_code=500, detail=str(error))
+    finally:
+        if connection is not None:
+            await connection.close()
+
+
 @app.post("/api/firms/{firm_id}/users/{target_user_id}/approve")
-async def approve_team_member(firm_id: str, target_user_id: str):
+async def approve_team_member(
+    firm_id: str,
+    target_user_id: str,
+    x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
+):
     """Approves a pending lawyer profile within the given firm."""
     connection = None
     try:
@@ -602,7 +696,8 @@ async def approve_team_member(firm_id: str, target_user_id: str):
                 firm_id,
             )
             firm_name = (firm_row["firm_name"] if firm_row else None) or "Your Law Firm"
-            sender_email = (firm_row["email_sender"] if firm_row else None) or ""
+            admin_sender, admin_password = await fetch_user_email_credentials(x_user_id)
+            sender_email = admin_sender or ((firm_row["email_sender"] if firm_row else None) or "")
             contact_email = (firm_row["contact_email"] if firm_row else None) or sender_email
 
             receipt_result = await anyio.to_thread.run_sync(
@@ -613,6 +708,7 @@ async def approve_team_member(firm_id: str, target_user_id: str):
                 updated_row["email"] or "",
                 updated_row["role"] or "member",
                 contact_email,
+                admin_password or None,
             )
             return {
                 "status": "success",
@@ -1126,7 +1222,8 @@ async def prompt_to_invoice_generator(
                 target_email = None
 
         email_delivered_to: Optional[str] = None
-        sender_email = (firm_data.get("email_sender") or "").strip()
+        user_sender_email, user_app_password = await fetch_user_email_credentials(user_id)
+        sender_email = user_sender_email or (firm_data.get("email_sender") or "").strip()
         if target_email and sender_email:
             mcp_server_params = StdioServerParameters(
                 command=sys.executable,
@@ -1144,6 +1241,7 @@ async def prompt_to_invoice_generator(
                                 "pdf_file_path": pdf_file_path,
                                 "client_name": client_name,
                                 "sender_email": sender_email,
+                                "app_password": user_app_password,
                                 "firm_name": firm_data.get("firm_name") or "Our Legal Firm",
                             },
                         )
@@ -1387,7 +1485,8 @@ async def prompt_to_invoice_generator(
 
         storage_reference = (matched_tx.reference_file or "").strip()
         client_name = matched_tx.party_name or "Client"
-        sender_email = (firm_data.get("email_sender") or "").strip()
+        user_sender_email, user_app_password = await fetch_user_email_credentials(user_id)
+        sender_email = user_sender_email or (firm_data.get("email_sender") or "").strip()
 
         # If `reference_file` in the sheet is empty or not yet a Google Drive link/ID,
         # search the firm's Google Drive for an already-stored PDF matching `invoice_id`
@@ -1460,6 +1559,7 @@ async def prompt_to_invoice_generator(
                                     "pdf_file_path": local_pdf_path,
                                     "client_name": client_name,
                                     "sender_email": sender_email,
+                                    "app_password": user_app_password,
                                     "firm_name": firm_data.get("firm_name") or "Our Legal Firm",
                                 },
                             )

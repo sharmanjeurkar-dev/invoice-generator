@@ -114,7 +114,11 @@ interface FirmFormState {
 
 export default function SettingsPage() {
   const router = useRouter();
-  const { firmId, isLoading: isFirmLoading, setCloudLedgerConfig } = useFirmStore();
+  const { userId, firmId, isLoading: isFirmLoading, setCloudLedgerConfig } = useFirmStore();
+
+  const [userOutboundEmail, setUserOutboundEmail] = useState("");
+  const [userAppPassword, setUserAppPassword] = useState("");
+  const [hasSavedAppPassword, setHasSavedAppPassword] = useState(false);
 
   const [form, setForm] = useState<FirmFormState>({
     firm_name: "",
@@ -291,6 +295,22 @@ export default function SettingsPage() {
       }
 
       if (cancelled) return;
+
+      // Load individual lawyer's personal outbound Gmail & App Password status
+      if (userId) {
+        try {
+          const emailRes = await fetch(`${API_URL}/api/users/${userId}/email-config`);
+          if (emailRes.ok) {
+            const emailData = await emailRes.json();
+            if (!cancelled) {
+              setUserOutboundEmail(emailData.outbound_email || "");
+              setHasSavedAppPassword(Boolean(emailData.has_app_password));
+            }
+          }
+        } catch {
+          // Non-fatal; user can still fill fields manually
+        }
+      }
 
       const pendingOAuth = pendingRedirectRef.current;
       const draftFields = (pendingOAuth?.draftState?.settingsFormDraft || {}) as Partial<FirmFormState>;
@@ -469,6 +489,25 @@ export default function SettingsPage() {
       });
 
       if (!res.ok) throw new Error(`Save failed (${res.status})`);
+
+      // Save individual user's personal outbound Gmail & App Password
+      if (userId && (userOutboundEmail.trim() || userAppPassword.trim())) {
+        const emailSaveRes = await fetch(`${API_URL}/api/users/${userId}/email-config`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            outbound_email: userOutboundEmail.trim(),
+            app_password: userAppPassword.trim() || null,
+          }),
+        });
+        if (!emailSaveRes.ok) {
+          throw new Error(`Personal email config save failed (${emailSaveRes.status})`);
+        }
+        if (userAppPassword.trim()) {
+          setHasSavedAppPassword(true);
+          setUserAppPassword("");
+        }
+      }
 
       setCloudLedgerConfig({
         storageProvider: normalizedWorkbookId ? "google" : null,
@@ -752,21 +791,40 @@ export default function SettingsPage() {
 
             <div className="border-t border-[#e5e7eb]" />
 
-            {/* Section 4: Outbound Email */}
+            {/* Section 4: Per-User Outbound Gmail SMTP */}
             <section>
               <SectionHeader
                 icon={Mail}
-                title="Invoice Sender Email"
-                description="Outbound sender address used when emailing generated invoices to clients."
+                title="My Outbound Email (Per-User Gmail SMTP)"
+                description="Each lawyer configures their own Gmail address and 16-character Google App Password so invoices and receipts send from your personal account."
               />
-              <Field
-                label="Outbound Email Address"
-                name="email_sender"
-                type="email"
-                value={form.email_sender}
-                onChange={handleChange}
-                placeholder="billing@yourfirm.com"
-              />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <Field
+                  label="My Outbound Gmail Address"
+                  name="user_outbound_email"
+                  type="email"
+                  value={userOutboundEmail}
+                  onChange={(e) => setUserOutboundEmail(e.target.value)}
+                  placeholder="yourname@gmail.com"
+                />
+                <Field
+                  label="My Gmail App Password"
+                  name="user_app_password"
+                  type="password"
+                  value={userAppPassword}
+                  onChange={(e) => setUserAppPassword(e.target.value)}
+                  placeholder={
+                    hasSavedAppPassword
+                      ? "Saved (leave blank to keep current)"
+                      : "16-character Google App Password"
+                  }
+                  helperText={
+                    hasSavedAppPassword
+                      ? "Your App Password is saved. Enter a new one only if you want to rotate it."
+                      : "Generate under Google Account > Security > 2-Step Verification > App passwords."
+                  }
+                />
+              </div>
             </section>
 
             <div className="border-t border-[#e5e7eb]" />
