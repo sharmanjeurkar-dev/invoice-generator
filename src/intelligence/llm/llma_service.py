@@ -22,7 +22,7 @@ from openai import OpenAI
 load_dotenv()
 
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
-DEFAULT_LLM_MODEL = os.getenv("NVIDIA_MODEL", "qwen/qwen4-35b-a3b")
+DEFAULT_LLM_MODEL = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
 MAX_INFERENCE_RETRIES = 3
 
 llm_client = OpenAI(
