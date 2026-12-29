@@ -57,8 +57,8 @@ def generate_invoice_pdf(
         )
         page = browser.new_page()
 
-        # Playwright renders the injected HTML string
-        page.set_content(rendered_html, wait_until="networkidle")
+        # Playwright renders the injected HTML string ("load" avoids Lambda networkidle stalls)
+        page.set_content(rendered_html, wait_until="load", timeout=15000)
 
         page.pdf(
             path=output_path,
