@@ -37,6 +37,7 @@ import {
   ExternalLink,
   FileSpreadsheet,
   LogOut,
+  Users,
 } from "lucide-react";
 import { supabase } from "../lib/supabaseClient";
 
@@ -121,6 +122,8 @@ function decodeBase64Json<T>(encodedValue: string | null): T | undefined {
 function DashboardHeader() {
   const router = useRouter();
   const [userName, setUserName] = useState("User");
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [pendingCount, setPendingCount] = useState(0);
   const [loggingOut, setLoggingOut] = useState(false);
 
   const handleLogout = async () => {
@@ -143,7 +146,7 @@ function DashboardHeader() {
 
       const { data } = await supabase
         .from("profiles")
-        .select("full_name")
+        .select("full_name, role, firm_id")
         .eq("id", user.id)
         .single();
 
@@ -151,6 +154,21 @@ function DashboardHeader() {
         setUserName(data.full_name);
       } else {
         setUserName(user.email?.split("@")[0] || "User");
+      }
+
+      if (data?.role === "admin" && data?.firm_id) {
+        setIsAdmin(true);
+        try {
+          const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+          const res = await fetch(`${apiUrl}/api/firms/${data.firm_id}/team`);
+          if (res.ok) {
+            const members: Array<{ status?: string }> = await res.json();
+            const unapproved = members.filter((m) => m.status !== "approved").length;
+            setPendingCount(unapproved);
+          }
+        } catch {
+          // Non-fatal: badge simply stays at 0 if backend is unreachable
+        }
       }
     };
 
@@ -165,6 +183,25 @@ function DashboardHeader() {
       </div>
 
       <div className="flex items-center gap-3">
+        {isAdmin && (
+          <Link
+            href="/team"
+            className="inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[#374151] hover:text-[#1f3864] bg-[#F7F7F5] hover:bg-[#ededeb] border border-[#d1d5db] px-3.5 py-2 rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-[#1f3864]/25"
+          >
+            <Users className="w-4 h-4" aria-hidden={true} />
+            <span>
+              Team
+              {pendingCount > 0 && (
+                <sup
+                  className="ml-1 inline-flex items-center justify-center rounded-full bg-[#b91c1c] px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
+                  title={`${pendingCount} unapproved employee${pendingCount === 1 ? "" : "s"}`}
+                >
+                  {pendingCount}
+                </sup>
+              )}
+            </span>
+          </Link>
+        )}
         <Link
           href="/settings"
           className="inline-flex min-h-[44px] items-center gap-2 text-sm font-medium text-[#374151] hover:text-[#1f3864] bg-[#F7F7F5] hover:bg-[#ededeb] border border-[#d1d5db] px-3.5 py-2 rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-[#1f3864]/25"

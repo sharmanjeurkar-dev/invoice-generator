@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useFirmStore } from "../../store/useFirmStore";
 import { supabase } from "../lib/supabaseClient";
@@ -83,18 +84,26 @@ export default function TeamDashboard() {
               Approve pending lawyers to grant them access to the firm workspace.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={async () => {
-              clearStoredGoogleAccessToken();
-              await supabase.auth.signOut();
-              router.replace("/login");
-            }}
-            className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#fecaca] bg-white px-3.5 py-2 text-xs font-medium text-[#991b1b] hover:bg-[#fef2f2] transition-colors shrink-0"
-          >
-            <LogOut className="w-4 h-4" aria-hidden={true} />
-            <span>Log Out</span>
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <Link
+              href="/agent"
+              className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-[#d1d5db] bg-white px-3.5 py-2 text-xs font-medium text-[#1f3864] hover:bg-[#f3f4f6] transition-colors"
+            >
+              Back to Workspace
+            </Link>
+            <button
+              type="button"
+              onClick={async () => {
+                clearStoredGoogleAccessToken();
+                await supabase.auth.signOut();
+                router.replace("/login");
+              }}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#fecaca] bg-white px-3.5 py-2 text-xs font-medium text-[#991b1b] hover:bg-[#fef2f2] transition-colors"
+            >
+              <LogOut className="w-4 h-4" aria-hidden={true} />
+              <span>Log Out</span>
+            </button>
+          </div>
         </div>
 
         <div className="p-0">
