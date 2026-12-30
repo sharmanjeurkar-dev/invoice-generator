@@ -93,7 +93,20 @@ function buildPromptPayload(
 
   if (messages.length === 0) return latestUserText + systemNote;
 
-  const history = messages
+  // Only carry conversation history from the current in-progress task.
+  // Once an invoice PDF or analytics dashboard completes, the next user
+  // message starts fresh instead of re-triggering the old draft_invoice prompt.
+  let activeStartIndex = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "ai" && (messages[i].fileUrl || messages[i].dashboardData)) {
+      activeStartIndex = i + 1;
+      break;
+    }
+  }
+  const activeMessages = messages.slice(activeStartIndex);
+  if (activeMessages.length === 0) return latestUserText + systemNote;
+
+  const history = activeMessages
     .map((m) => (m.role === "user" ? `User: ${m.text}` : `AI asked: ${m.text}`))
     .join("\n");
 
