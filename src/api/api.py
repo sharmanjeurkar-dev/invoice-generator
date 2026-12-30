@@ -570,14 +570,28 @@ def determine_pending_client_save_payload(
 
 
 def build_client_update_preview_message(
-    client_name: str, line1: str, line2: str, line3: str, new_email: Optional[str]
+    client_name: str,
+    line1: str,
+    line2: str,
+    line3: str,
+    new_email: Optional[str],
+    new_name: Optional[str] = None,
 ) -> str:
     """Builds the deterministic preview message shown before overwriting a client row."""
-    formatted_addr = ", ".join(part for part in (line1, line2, line3) if part) or "(unchanged)"
-    email_preview = f"\n• Email: {new_email}" if new_email else ""
+    lines = []
+    if new_name and new_name.strip() and new_name.strip().lower() != client_name.strip().lower():
+        lines.append(f"• Name: {client_name} → {new_name.strip()}")
+    formatted_addr = ", ".join(part for part in (line1, line2, line3) if part)
+    if formatted_addr:
+        lines.append(f"• Address: {formatted_addr}")
+    if new_email:
+        lines.append(f"• Email: {new_email}")
+    if not lines:
+        lines.append("• (No changes detected)")
+    changes_block = "\n".join(lines)
     return (
-        f"From our discussion, I inferred these details for {client_name}:\n"
-        f"• Address: {formatted_addr}{email_preview}\n\n"
+        f"From our discussion, I inferred these updates for {client_name}:\n"
+        f"{changes_block}\n\n"
         "Should I save these updated details to your Clients sheet? "
         "(Reply 'Yes' to confirm, or tell me any changes)"
     )
@@ -590,18 +604,19 @@ def user_confirmed_client_update_in_chat(
     line2: str,
     line3: str,
     new_email: Optional[str],
+    new_name: Optional[str] = None,
 ) -> bool:
     """
     Returns True ONLY when:
       1. The immediately preceding AI message displayed the exact same preview
-         for `(client_name, line1, line2, line3, new_email)` (meaning the user did
-         not tweak any address/email field in their latest turn), AND
+         for `(client_name, line1, line2, line3, new_email, new_name)` (meaning
+         the user did not tweak any field in their latest turn), AND
       2. The user's latest reply contains an affirmative confirmation word and
          no modification/negation words (like "Ok wait, change floor to 5").
     """
     cleaned_prompt = strip_system_notes_from_prompt(raw_prompt)
     expected_preview = build_client_update_preview_message(
-        client_name, line1, line2, line3, new_email
+        client_name, line1, line2, line3, new_email, new_name
     )
 
     # Check the most recent `AI asked:` turn so stale confirmations never misfire
@@ -1422,6 +1437,7 @@ async def prompt_to_invoice_generator(
     # =========================================================================
     if action == "update_client":
         client_name = (ai_json.get("client_name") or "").strip()
+        new_name = (ai_json.get("new_name") or "").strip() or None
         new_address = ai_json.get("new_address", {}) or {}
         new_email = (ai_json.get("new_email") or "").strip() or None
 
@@ -1439,10 +1455,10 @@ async def prompt_to_invoice_generator(
 
         # Require explicit confirmation of the exact current preview before overwriting
         if not user_confirmed_client_update_in_chat(
-            prompt_text, client_name, line1, line2, line3, new_email
+            prompt_text, client_name, line1, line2, line3, new_email, new_name
         ):
             preview_message = build_client_update_preview_message(
-                client_name, line1, line2, line3, new_email
+                client_name, line1, line2, line3, new_email, new_name
             )
             return JSONResponse(
                 content={
@@ -1458,9 +1474,15 @@ async def prompt_to_invoice_generator(
                 address_line2=line2,
                 address_line3=line3,
                 new_email=new_email,
+                new_name=new_name,
             )
             if was_updated:
-                msg = f"Successfully updated {client_name} in your Google Sheet."
+                display_updated = (
+                    f"{client_name} → {new_name}"
+                    if new_name and new_name.lower() != client_name.lower()
+                    else client_name
+                )
+                msg = f"Successfully updated {display_updated} in your Google Sheet."
             else:
                 msg = (
                     f"I couldn't find an existing client named '{client_name}' "

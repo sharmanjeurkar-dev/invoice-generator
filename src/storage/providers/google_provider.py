@@ -570,12 +570,13 @@ class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
     async def update_existing_client(
         self,
         client_name: str,
-        address_line1: str,
+        address_line1: str = "",
         address_line2: str = "",
         address_line3: str = "",
         new_email: Optional[str] = None,
+        new_name: Optional[str] = None,
     ) -> bool:
-        """Updates an existing client's address (and optional email) by case-insensitive name."""
+        """Updates an existing client's name, address, and/or email by case-insensitive name."""
         target_name_lower = client_name.strip().lower()
         indexed_rows = await self._fetch_indexed_tab_rows(
             CLIENT_SHEET_TAB_NAME, CLIENT_TAB_END_COLUMN
@@ -584,9 +585,12 @@ class GoogleSheetsStorageProvider(BaseFirmStorageProvider):
         for sheet_row_number, raw_row in indexed_rows:
             existing_client = ClientRecord.from_sheet_row(raw_row)
             if existing_client and existing_client.name.strip().lower() == target_name_lower:
-                existing_client.address_line1 = address_line1 or ""
-                existing_client.address_line2 = address_line2 or ""
-                existing_client.address_line3 = address_line3 or ""
+                if new_name and new_name.strip():
+                    existing_client.name = new_name.strip()
+                if any((address_line1.strip(), address_line2.strip(), address_line3.strip())):
+                    existing_client.address_line1 = address_line1.strip()
+                    existing_client.address_line2 = address_line2.strip()
+                    existing_client.address_line3 = address_line3.strip()
                 if new_email:
                     existing_client.email = new_email
                 existing_client.updated_at = current_utc_iso_timestamp()

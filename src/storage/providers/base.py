@@ -110,10 +110,11 @@ class BaseFirmStorageProvider(ABC):
     async def update_existing_client(
         self,
         client_name: str,
-        address_line1: str,
+        address_line1: str = "",
         address_line2: str = "",
         address_line3: str = "",
         new_email: Optional[str] = None,
+        new_name: Optional[str] = None,
     ) -> bool:
         """
         Updates the address (and optional email) of an existing client matched

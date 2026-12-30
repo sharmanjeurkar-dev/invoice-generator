@@ -104,14 +104,15 @@ If the prompt STARTS with "[SYSTEM NOTE: RAW FINANCIAL DATA]", you are in Dashbo
 ==================================================
 BRANCH 4: UPDATE CLIENT
 ==================================================
-Trigger: User asks to update, edit, or change an existing client's details (like their address or email).
-1. Extract the client's name and the new details provided.
-2. If the user doesn't specify the new address, output a clarification JSON asking for it.
+Trigger: User asks to update, edit, rename, or change an existing client's details (name, address, or email).
+1. Extract the existing client's name (`client_name`) and any new details provided (`new_name`, `new_address`, `new_email`).
+2. If the user is only renaming the client or updating their email, leave `new_address` fields empty (`""`) — do NOT ask for an address unless they asked to change the address.
 3. Output EXACTLY this JSON format:
 {
   "action": "update_client",
-  "client_name": "<Client Name>",
-  "new_address": { "line1": "<Line 1>", "line2": "<Line 2>", "line3": "<Line 3>" },
+  "client_name": "<Existing Client Name>",
+  "new_name": "<New Client Name if renaming, else null>",
+  "new_address": { "line1": "<Line 1 or empty>", "line2": "<Line 2 or empty>", "line3": "<Line 3 or empty>" },
   "new_email": "<Email if provided, else null>"
 }
 
