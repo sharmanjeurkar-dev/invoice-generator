@@ -44,6 +44,12 @@ type Role = "user" | "ai";
 
 const CHART_COLORS = ["#1f3864", "#0f766e", "#b45309", "#991b1b"];
 
+interface ClientFieldDiff {
+  field: string;
+  old: string;
+  new: string;
+}
+
 interface PendingClientSavePayload {
   is_new_client: boolean;
   name: string;
@@ -51,6 +57,7 @@ interface PendingClientSavePayload {
   address_line2: string;
   address_line3: string;
   email: string | null;
+  changes?: ClientFieldDiff[];
 }
 
 interface ChartConfig {
@@ -291,18 +298,39 @@ function PendingClientSaveCard({
       </div>
 
       {!isEditing ? (
-        <div className="rounded-lg bg-[#F7F7F5] px-3.5 py-2.5 text-xs text-[#1a1a1a] space-y-1">
-          <div>
-            <span className="font-semibold">Name:</span> {draft.name}
-          </div>
-          <div>
-            <span className="font-semibold">Address:</span> {formattedAddress}
-          </div>
-          {draft.email && (
-            <div>
-              <span className="font-semibold">Email:</span> {draft.email}
+        <div className="space-y-2">
+          {!initialClient.is_new_client && initialClient.changes && initialClient.changes.length > 0 && (
+            <div className="rounded-lg border border-[#e5e7eb] bg-[#fafafa] px-3.5 py-2.5 text-xs space-y-1.5">
+              <p className="font-semibold text-[#374151]">Detected changes:</p>
+              {initialClient.changes.map((diff) => (
+                <div key={diff.field} className="space-y-0.5">
+                  <span className="font-medium text-[#1f3864]">{diff.field}:</span>
+                  <div className="flex flex-wrap items-center gap-1.5 pl-2">
+                    <span className="rounded bg-[#fef2f2] px-1.5 py-0.5 text-[#991b1b] line-through">
+                      {diff.old}
+                    </span>
+                    <span className="text-[#6b7280]" aria-hidden={true}>→</span>
+                    <span className="rounded bg-[#f0fdf4] px-1.5 py-0.5 font-medium text-[#166534]">
+                      {diff.new}
+                    </span>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
+          <div className="rounded-lg bg-[#F7F7F5] px-3.5 py-2.5 text-xs text-[#1a1a1a] space-y-1">
+            <div>
+              <span className="font-semibold">Name:</span> {draft.name}
+            </div>
+            <div>
+              <span className="font-semibold">Address:</span> {formattedAddress}
+            </div>
+            {draft.email && (
+              <div>
+                <span className="font-semibold">Email:</span> {draft.email}
+              </div>
+            )}
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-2.5">

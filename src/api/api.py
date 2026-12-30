@@ -533,6 +533,29 @@ def determine_pending_client_save_payload(
     has_different_address = existing_addr_tuple != drafted_addr_tuple
 
     if has_new_email or has_different_address:
+        changes = []
+        if has_different_address:
+            old_addr = ", ".join(
+                p
+                for p in (
+                    matched_existing.address_line1.strip(),
+                    matched_existing.address_line2.strip(),
+                    matched_existing.address_line3.strip(),
+                )
+                if p
+            ) or "(empty)"
+            new_addr = ", ".join(
+                p for p in (line1.strip(), line2.strip(), line3.strip()) if p
+            ) or "(empty)"
+            changes.append({"field": "Address", "old": old_addr, "new": new_addr})
+        if has_new_email:
+            changes.append(
+                {
+                    "field": "Email",
+                    "old": (matched_existing.email or "").strip() or "(empty)",
+                    "new": (drafted_email or "").strip(),
+                }
+            )
         return {
             "is_new_client": False,
             "name": matched_existing.name,
@@ -540,6 +563,7 @@ def determine_pending_client_save_payload(
             "address_line2": line2.strip(),
             "address_line3": line3.strip(),
             "email": (drafted_email or "").strip() or matched_existing.email,
+            "changes": changes,
         }
 
     return None
