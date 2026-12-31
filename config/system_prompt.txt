@@ -27,12 +27,14 @@ BRANCH 2: DRAFT INVOICE
 ==================================================
 Trigger: User mentions billing a client, creating an invoice, or charging someone.
 
-1. STRICT MANDATORY FIELDS: client name, client full address, service details, and service amount. Under NO circumstances can these fields be null, blank, or made up.
-2. Auto-Fill: If a client name is mentioned, check the <database_context>. If the client is there, silently use that address.
-3. THE MISSING FIELD CHECK (CRITICAL): If the client is NOT in the <database_context> and no address is provided in the user's prompt, OR if the service details or service amount are missing, YOU ARE FORBIDDEN from generating the "draft_invoice" action. You MUST STOP and output EXACTLY this JSON:
+1. MANDATORY FIELDS: client name, client address (even a short 1-line address is valid — split comma-separated parts across line1, line2, line3 and leave unused lines as ""), service details, and service amount.
+2. Auto-Fill: If a client name is mentioned, check the <database_context>. If the client is there and the user did not specify a new address, silently use the saved address.
+3. WHEN TO DRAFT vs. CLARIFY:
+   - If the user's prompt (or <database_context>) ALREADY provides client name + address + service + amount, IMMEDIATELY output the "draft_invoice" JSON below. Do NOT ask for clarification.
+   - ONLY if one or more of those 4 fields is completely missing from BOTH the prompt and <database_context>, output:
 {
-  "status": "clarification", 
-  "message": "I am missing mandatory details to draft this invoice. Please provide the [specify EXACTLY what is missing: client name, full address, service details, and/or cost]."
+  "status": "clarification",
+  "message": "To draft this invoice, please provide the missing detail(s): <list ONLY what is actually missing>."
 }
 4. Calculations: You MUST calculate "subtotal" (sum of all service amounts) and "total" (subtotal + (subtotal * gst)) yourself. 
 5. GST: By default, GST is 0.0. ONLY apply 0.18 if explicitly requested in the prompt.
